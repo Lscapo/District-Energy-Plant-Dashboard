@@ -936,7 +936,7 @@ function flagList(rec,rules){
 function recordFlags(rec){return flagList(rec).map(function(f){return f.text;});}
 // ===== RULES END =====
 // ===== DASH LOGIC BEGIN (pure, no DOM; tested in Node) =====
-var DASH_VERSION='v1.40 - 2026-12-29';
+var DASH_VERSION='v1.41 - 2026-12-29';
 var NAME_KEYS=['unit','pump','zone'];
 function itemName(it){return(it&&(it.unit||it.pump||it.zone))||'';}
 // getPath(rec,'boiler_plant.boilers[B-1].psi') -> value (undefined if absent)
@@ -2262,7 +2262,7 @@ function hxSettings(bas,name){
   return{db:none(h.db)?bas.defaultDb:h.db,allowMin:none(h.allowMin)?bas.allowMin:h.allowMin,spField:h.spField||defaultSpField(name),
          spHoldH:none(h.spHoldH)?(hxSystemOf(name)==='cooling'?bas.spHoldCoolingH:bas.spHoldOtherH):h.spHoldH,spHistory:h.spHistory||[]};
 }
-function hxNames(records){var out=[];SECTIONS.forEach(function(sec){if(!sec.hx)return;records.forEach(function(r){sectionItems(r,sec).forEach(function(it){if(out.indexOf(it.name)<0)out.push(it.name);});});});return out.sort(function(a,b){return(+a.replace(/\D/g,''))-(+b.replace(/\D/g,''));});}
+function hxNames(records){var out=[];((SITE&&SITE.exchangers)||[]).forEach(function(e){if(e&&e.name&&out.indexOf(e.name)<0)out.push(e.name);});SECTIONS.forEach(function(sec){if(!sec.hx)return;records.forEach(function(r){sectionItems(r,sec).forEach(function(it){if(out.indexOf(it.name)<0)out.push(it.name);});});});return out.sort(function(a,b){return(+a.replace(/\D/g,''))-(+b.replace(/\D/g,''));});}
 // guess what a BAS column is from its header; the answer is only a starting point the person confirms
 function suggestRole(header,known){
   var site=sitePointRule(header);if(site)return site;
