@@ -1,0 +1,41 @@
+name: Move plant data into site folders
+
+# Run by hand from the Actions tab. Reads the token from the repository secret DATA_TOKEN.
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        description: 'What to run'
+        required: true
+        type: choice
+        options:
+          - 1. OSLU dry run (changes nothing)
+          - 2. OSLU move data (real run; also use it again after every iPad has updated)
+          - 3. Cambie Gardens dry run (changes nothing)
+          - 4. Cambie Gardens add plant (real run)
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run
+        env:
+          GH_TOKEN: ${{ secrets.DATA_TOKEN }}
+          WHAT: ${{ inputs.what }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "The repository secret DATA_TOKEN is not set."; exit 2; fi
+          DASH=tools/OSLU_PlantRound_Dashboard.html
+          case "$WHAT" in
+            "1."*) node tools/migrate_to_sites.js --dashboard $DASH --dry-run ;;
+            "2."*) node tools/migrate_to_sites.js --dashboard $DASH ;;
+            "3."*) node tools/migrate_to_sites.js --dashboard $DASH --add-only --site cambie-gardens --name "Cambie Gardens" --site-json tools/sites/cambie-gardens.site.json --dry-run ;;
+            "4."*) node tools/migrate_to_sites.js --dashboard $DASH --add-only --site cambie-gardens --name "Cambie Gardens" --site-json tools/sites/cambie-gardens.site.json ;;
+            *) echo "Unknown choice"; exit 2 ;;
+          esac
