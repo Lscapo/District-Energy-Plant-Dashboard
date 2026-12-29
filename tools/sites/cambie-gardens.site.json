@@ -1,0 +1,218 @@
+{
+ "id": "cambie-gardens",
+ "name": "Cambie Gardens",
+ "roundSheet": false,
+ "sections": [],
+ "units": {
+  "temperature": "°C",
+  "pressure": "kPa"
+ },
+ "hxCooling": "^HX-(7|11)$",
+ "bas": {
+  "allowMin": 30,
+  "defaultDb": 4,
+  "activeMin": 26,
+  "svc": {
+   "cooling": {
+    "tempTol": 5,
+    "tempDir": "above",
+    "dpTol": 10,
+    "dpDir": "below"
+   },
+   "heating": {
+    "tempTol": 15,
+    "tempDir": "below",
+    "dpTol": 10,
+    "dpDir": "below"
+   }
+  }
+ },
+ "loops": [
+  {
+   "id": "west-tower-hws",
+   "name": "West Tower HWS"
+  },
+  {
+   "id": "east-tower-hws",
+   "name": "East Tower HWS"
+  },
+  {
+   "id": "affordable-housing-hws",
+   "name": "Affordable Housing HWS"
+  },
+  {
+   "id": "west-tower-chws",
+   "name": "West Tower CHWS"
+  },
+  {
+   "id": "east-tower-chws",
+   "name": "East Tower CHWS"
+  }
+ ],
+ "exchangers": [
+  {
+   "name": "HX-5",
+   "service": "heating",
+   "loop": "west-tower-hws"
+  },
+  {
+   "name": "HX-6",
+   "service": "heating",
+   "loop": "west-tower-hws"
+  },
+  {
+   "name": "HX-9",
+   "service": "heating",
+   "loop": "east-tower-hws"
+  },
+  {
+   "name": "HX-10",
+   "service": "heating",
+   "loop": "east-tower-hws"
+  },
+  {
+   "name": "HX-13",
+   "service": "heating",
+   "loop": "affordable-housing-hws"
+  },
+  {
+   "name": "HX-14",
+   "service": "heating",
+   "loop": "affordable-housing-hws"
+  },
+  {
+   "name": "HX-7",
+   "service": "cooling",
+   "loop": "west-tower-chws"
+  },
+  {
+   "name": "HX-11",
+   "service": "cooling",
+   "loop": "east-tower-chws"
+  }
+ ],
+ "points": [
+  {
+   "match": "__HE(\\d+)_LD_LWT",
+   "role": "hx_delivery",
+   "target": "HX-$1"
+  },
+  {
+   "match": "__MV24_Cntrl",
+   "role": "hx_active",
+   "target": "HX-5"
+  },
+  {
+   "match": "__MV25_Cntrl",
+   "role": "hx_active",
+   "target": "HX-6"
+  },
+  {
+   "match": "__MV26_Cntrl",
+   "role": "hx_active",
+   "target": "HX-7"
+  },
+  {
+   "match": "__MV28_Cntrl",
+   "role": "hx_active",
+   "target": "HX-9"
+  },
+  {
+   "match": "__MV29_Cntrl",
+   "role": "hx_active",
+   "target": "HX-10"
+  },
+  {
+   "match": "__MV30_Cntrl",
+   "role": "hx_active",
+   "target": "HX-11"
+  },
+  {
+   "match": "__MV32_Cntrl",
+   "role": "hx_active",
+   "target": "HX-13"
+  },
+  {
+   "match": "__MV33_Cntrl",
+   "role": "hx_active",
+   "target": "HX-14"
+  },
+  {
+   "match": "Term_Eff_HWSTemp_SP",
+   "role": "hx_setpoint",
+   "target": "HX-5",
+   "also": [
+    "HX-6",
+    "HX-9",
+    "HX-10",
+    "HX-13",
+    "HX-14"
+   ]
+  },
+  {
+   "match": "Term_Eff_CHWSTemp_SP",
+   "role": "hx_setpoint",
+   "target": "HX-7",
+   "also": [
+    "HX-11"
+   ]
+  },
+  {
+   "match": "DEU_Eff_CHWSTemp_SP",
+   "role": "svc",
+   "target": "cooling",
+   "kind": "temp_sp"
+  },
+  {
+   "match": "LLH2_LD_LWT_COV",
+   "role": "ignore"
+  },
+  {
+   "match": "LLH2_LD_LWT",
+   "role": "svc",
+   "target": "cooling",
+   "kind": "temp"
+  },
+  {
+   "match": "CHWS_Pump_DP_SP",
+   "role": "svc",
+   "target": "cooling",
+   "kind": "dp_sp"
+  },
+  {
+   "match": "CHWS_Pump_DP\\b",
+   "role": "svc",
+   "target": "cooling",
+   "kind": "dp"
+  },
+  {
+   "match": "HWS_SecLoop__HWS_Pump_DP_SP",
+   "role": "svc",
+   "target": "heating",
+   "kind": "dp_sp"
+  },
+  {
+   "match": "HWS_SecLoop__HWS_Pump_DP\\b",
+   "role": "svc",
+   "target": "heating",
+   "kind": "dp"
+  },
+  {
+   "match": "Boiler__Boiler_TempSP",
+   "role": "svc",
+   "target": "heating",
+   "kind": "temp_sp"
+  },
+  {
+   "match": "Boiler__BLR_LWT",
+   "role": "svc",
+   "target": "heating",
+   "kind": "temp"
+  },
+  {
+   "match": "Boiler_?_B1_[RS]WT",
+   "role": "ignore"
+  }
+ ],
+ "defaultRules": []
+}
