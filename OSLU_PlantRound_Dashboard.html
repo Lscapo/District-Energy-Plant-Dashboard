@@ -446,9 +446,10 @@ button.chipbtn:focus-visible{outline:2px solid var(--teal);outline-offset:2px;}
 </head>
 <body>
 <header class="top">
-  <div><h1>ONNI South Lake Union · District Energy</h1><p>Plant rounds dashboard · Capilano Energy · <span class="ver" id="ver"></span></p></div>
+  <div><h1 id="site-h1">ONNI South Lake Union · District Energy</h1><p>Plant rounds dashboard · Capilano Energy · <span class="ver" id="ver"></span></p></div>
   <div class="topr">
     <span id="upd">Not loaded yet</span><span id="cd"></span>
+    <select class="tbtn" id="site-sel" aria-label="Plant" hidden></select>
     <button class="tbtn" id="btn-refresh">Refresh now</button>
     <button class="tbtn" id="btn-token">Token</button>
     <button class="tbtn" id="btn-admin" aria-pressed="false">Admin mode: off</button>
@@ -599,8 +600,34 @@ var GH_TOKEN=''; try{GH_TOKEN=localStorage.getItem('oslu-token')||'';}catch(e){}
 // The page defines GH_REPO ('owner/repo'), GH_BRANCH ('data') and GH_TOKEN (string, may be empty).
 // Every write follows one rule: fetch the CURRENT remote file, apply a small ID-based change
 // to that fresh copy, PUT with the SHA from that same fetch. Local copies are never a write base.
-function ghUrl(file){return 'https://api.github.com/repos/'+GH_REPO+'/contents/'+file+'?ref='+GH_BRANCH;}
-function ghPutUrl(file){return 'https://api.github.com/repos/'+GH_REPO+'/contents/'+file;}
+// STORAGE MODULE. Every read and write of the data repo goes through the functions below, and storePath() is the only place a
+// repo path is built. File names passed in are relative to the current site's folder (STORE.dir); STORE.dir is '' until a site is chosen.
+// STORE.blocked: set when the link names a site that does not exist. Every read and write is then refused, so nothing is ever filed under a mistyped site.
+var STORE={site:'oslu',dir:'sites/oslu/',blocked:false};
+function validSiteId(id){return typeof id==='string'&&/^[a-z0-9]+(-[a-z0-9]+)*$/.test(id);}
+function setStoreSite(id){if(!validSiteId(id))return false;STORE.site=id;STORE.dir='sites/'+id+'/';return true;}
+function storePath(file){return STORE.dir+file;}
+// localStorage key for a value that belongs to one site: oslu:<site>:<name>. Keys shared by every site (token, name, palette) keep their plain oslu-<name> form.
+function siteKey(name){return'oslu:'+STORE.site+':'+name;}
+// One-time move of OSLU's older key names (oslu-<name>, oslu-outbox:<id>) to the per-site names. Unsent rounds move first. A key is copied, read back,
+// and only then removed; if the new key already holds something different the old one is left alone. Safe to run on every start. -> keys moved
+function moveLegacyKeys(names){
+  if(STORE.site!=='oslu')return 0;
+  var moved=0;
+  try{
+    var pairs=[],i,k;
+    for(i=0;i<localStorage.length;i++){k=localStorage.key(i);if(k&&k.indexOf('oslu-outbox:')===0)pairs.push([k,siteKey('outbox:'+k.slice(12))]);}
+    names.forEach(function(n){pairs.push(['oslu-'+n,siteKey(n)]);});
+    pairs.forEach(function(p){
+      var v=localStorage.getItem(p[0]);if(v===null)return;
+      if(localStorage.getItem(p[1])===null)localStorage.setItem(p[1],v);
+      if(localStorage.getItem(p[1])===v){localStorage.removeItem(p[0]);moved++;}
+    });
+  }catch(e){}
+  return moved;
+}
+function ghUrl(path){return 'https://api.github.com/repos/'+GH_REPO+'/contents/'+path+'?ref='+GH_BRANCH;}
+function ghPutUrl(path){return 'https://api.github.com/repos/'+GH_REPO+'/contents/'+path;}
 function monthFile(dateIso){var m=/^(\d{4})-(\d{2})-\d{2}$/.exec(String(dateIso||''));return m?'data-'+m[1]+'-'+m[2]+'.json':null;}
 function b64ToUtf8(b){
   var bin=atob(String(b).replace(/\s/g,''));
@@ -610,6 +637,18 @@ function b64ToUtf8(b){
 }
 function utf8ToB64(s){return btoa(unescape(encodeURIComponent(s)));}
 function stripLocal(e){var c={};for(var k in e){if(k!=='synced')c[k]=e[k];}return c;}
+// Every record written to a plant's folder says which plant it belongs to (site_id, right after id). A record that already names another plant is never written.
+function withSite(r){
+  if(!r||typeof r!=='object'||Array.isArray(r)||r.site_id)return r;
+  var o={},done=false;
+  for(var k in r){o[k]=r[k];if(k==='id'){o.site_id=STORE.site;done=true;}}
+  if(!done)o.site_id=STORE.site;
+  return o;
+}
+function foreignSite(list){
+  for(var i=0;i<list.length;i++){var r=list[i];if(r&&typeof r==='object'&&r.site_id&&r.site_id!==STORE.site)return r.site_id;}
+  return null;
+}
 
 // One timer covers the whole request INCLUDING reading the body (a stalled body hangs forever otherwise)
 async function ghRequest(url,opts,ms){
@@ -627,27 +666,51 @@ function ghHdr(accept,json){
   return h;
 }
 
+// Read one repo path (full path). -> {ok:true,missing:true} | {ok:true,text,sha,size} | {ok:false,reason,status}. Throws on network/parse trouble (callers catch).
+async function ghReadText(path){
+  var r=await ghRequest(ghUrl(path),{headers:ghHdr()},5000);
+  if(r.status===404)return{ok:true,missing:true,sha:null};
+  if(r.status===401)return{ok:false,reason:'auth',status:401};
+  if(!r.ok)return{ok:false,reason:'http',status:r.status};
+  var j=JSON.parse(r.text);
+  var text;
+  if(j.content&&j.encoding!=='none'){
+    text=b64ToUtf8(j.content);
+  }else if(j.size>0){
+    // Contents API returns EMPTY content for files over 1 MB -- fetch the raw body instead
+    var rr=await ghRequest(ghUrl(path),{headers:ghHdr('application/vnd.github.raw+json')},12000);
+    if(!rr.ok)return{ok:false,reason:'http',status:rr.status};
+    text=rr.text;
+  }else{text='';}
+  return{ok:true,text:text,sha:j.sha,size:j.size};
+}
+
+// A list file (rounds, notes, metrics, limits, settings) in the current site's folder
 async function ghFetchRemote(file){
+  if(STORE.blocked)return{ok:false,reason:'site'};
   if(!GH_TOKEN)return{ok:false,reason:'notoken'};
   try{
-    var r=await ghRequest(ghUrl(file),{headers:ghHdr()},5000);
-    if(r.status===404)return{ok:true,list:[],sha:null,missing:true};
-    if(r.status===401)return{ok:false,reason:'auth',status:401};
-    if(!r.ok)return{ok:false,reason:'http',status:r.status};
-    var j=JSON.parse(r.text);
-    var text;
-    if(j.content&&j.encoding!=='none'){
-      text=b64ToUtf8(j.content);
-    }else if(j.size>0){
-      // Contents API returns EMPTY content for files over 1 MB -- fetch the raw body instead
-      var rr=await ghRequest(ghUrl(file),{headers:ghHdr('application/vnd.github.raw+json')},12000);
-      if(!rr.ok)return{ok:false,reason:'http',status:rr.status};
-      text=rr.text;
-    }else{text='[]';}
-    var list=JSON.parse(text);
+    var rd=await ghReadText(storePath(file));
+    if(!rd.ok)return rd;
+    if(rd.missing)return{ok:true,list:[],sha:null,missing:true};
+    var list=JSON.parse(rd.text===''?'[]':rd.text);
     if(!Array.isArray(list))return{ok:false,reason:'format'};
-    if(j.size>10&&list.length===0)return{ok:false,reason:'format'}; // never trust an "empty" read of a non-empty file
-    return{ok:true,list:list,sha:j.sha,size:j.size};
+    if(rd.size>10&&list.length===0)return{ok:false,reason:'format'}; // never trust an "empty" read of a non-empty file
+    return{ok:true,list:list,sha:rd.sha,size:rd.size};
+  }catch(e){return{ok:false,reason:'network',error:String(e)};}
+}
+
+// An object file (sites.json, site.json). root:true reads from the repo root instead of the current site's folder.
+async function storeLoadObject(file,root){
+  if(STORE.blocked&&!root)return{ok:false,reason:'site'};
+  if(!GH_TOKEN)return{ok:false,reason:'notoken'};
+  try{
+    var rd=await ghReadText(root?file:storePath(file));
+    if(!rd.ok)return rd;
+    if(rd.missing)return{ok:true,obj:null,sha:null,missing:true};
+    var obj=rd.text===''?null:JSON.parse(rd.text);
+    if(!obj||typeof obj!=='object'||Array.isArray(obj))return{ok:false,reason:'format'};
+    return{ok:true,obj:obj,sha:rd.sha,size:rd.size};
   }catch(e){return{ok:false,reason:'network',error:String(e)};}
 }
 
@@ -655,7 +718,7 @@ async function ghPut(file,list,sha,message){
   try{
     var body={message:message,content:utf8ToB64(JSON.stringify(list.map(stripLocal))),branch:GH_BRANCH};
     if(sha)body.sha=sha;
-    var w=await ghRequest(ghPutUrl(file),{method:'PUT',headers:ghHdr(null,true),body:JSON.stringify(body)},20000);
+    var w=await ghRequest(ghPutUrl(storePath(file)),{method:'PUT',headers:ghHdr(null,true),body:JSON.stringify(body)},20000);
     if(w.ok)return{ok:true};
     return{ok:false,status:w.status};
   }catch(e){return{ok:false,error:String(e)};} // outcome unknown -- the next attempt re-checks by ID
@@ -663,6 +726,7 @@ async function ghPut(file,list,sha,message){
 
 // mutator(remoteList) -> null (nothing to change) or {list, added, removed}
 async function ghMutate(file,mutator,message){
+  if(STORE.blocked)return{ok:false,reason:'site'};
   if(!GH_TOKEN)return{ok:false,reason:'notoken'};
   for(var attempt=0;attempt<3;attempt++){
     var rem=await ghFetchRemote(file);
@@ -674,8 +738,11 @@ async function ghMutate(file,mutator,message){
     for(var i=0;i<rem.list.length;i++){if(!keep.has(rem.list[i]))lost++;}
     var added=plan.list.length-(rem.list.length-lost);
     if(lost!==(plan.removed||0)||added!==(plan.added||0))return{ok:false,reason:'guard'};
-    var w=await ghPut(file,plan.list,rem.sha,message);
-    if(w.ok)return{ok:true,changed:true,list:plan.list};
+    var foreign=foreignSite(plan.list);if(foreign)return{ok:false,reason:'sitemix',detail:foreign};
+    // records already in the file are written back exactly as they were; only new or changed ones are stamped
+    var old=new Set(rem.list),stamped=plan.list.map(function(r){return old.has(r)?r:withSite(r);});
+    var w=await ghPut(file,stamped,rem.sha,message);
+    if(w.ok)return{ok:true,changed:true,list:stamped};
     if(w.status===409||w.status===422)continue; // someone wrote first: re-fetch, re-apply, retry
     if(w.status===401)return{ok:false,reason:'auth',status:401};
     return{ok:false,reason:w.status?'http':'network',status:w.status};
@@ -694,10 +761,29 @@ async function ghDeleteById(file,id){
   },'Delete round '+id);
 }
 
+// The file names in one repo folder ('' = the repo root, 'sites/oslu' = a site). Used by the one-time migration; the apps name their files directly.
+async function storeList(dir){
+  if(!GH_TOKEN)return{ok:false,reason:'notoken'};
+  try{
+    var r=await ghRequest(ghUrl(dir),{headers:ghHdr()},8000);
+    if(r.status===404)return{ok:true,names:[],missing:true};
+    if(r.status===401)return{ok:false,reason:'auth',status:401};
+    if(!r.ok)return{ok:false,reason:'http',status:r.status};
+    var j=JSON.parse(r.text);if(!Array.isArray(j))return{ok:false,reason:'format'};
+    return{ok:true,names:j.filter(function(e){return e&&e.type==='file';}).map(function(e){return e.name;})};
+  }catch(e){return{ok:false,reason:'network',error:String(e)};}
+}
+
+// The storage module's public names: list-file load, safe merge write, delete by id, object-file load.
+var storeLoad=ghFetchRemote, storeMutate=ghMutate, storeDelete=ghDeleteById;
+
 // Plain-language text for every failure reason (never a generic "offline")
 function ghExplain(r){
   if(!r||r.ok)return '';
   if(r.reason==='notoken')return 'No token set';
+  if(r.reason==='site')return 'This link names a plant that does not exist. Ask for a new link. Nothing was sent';
+  if(r.reason==='sitemix')return 'This file holds records for another plant ('+(r.detail||'unknown')+'). Nothing was written';
+  if(r.reason==='config')return 'This plant\'s setup file (site.json) has a problem: '+(r.detail||'unreadable')+'. Nothing was loaded';
   if(r.reason==='auth')return 'Token rejected (401). Tap Token to change it';
   if(r.reason==='http'){
     if(r.status===403)return 'Token lacks permission, or GitHub rate limit reached (403)';
@@ -850,7 +936,7 @@ function flagList(rec,rules){
 function recordFlags(rec){return flagList(rec).map(function(f){return f.text;});}
 // ===== RULES END =====
 // ===== DASH LOGIC BEGIN (pure, no DOM; tested in Node) =====
-var DASH_VERSION='v1.35 - 2026-12-27';
+var DASH_VERSION='v1.40 - 2026-12-29';
 var NAME_KEYS=['unit','pump','zone'];
 function itemName(it){return(it&&(it.unit||it.pump||it.zone))||'';}
 // getPath(rec,'boiler_plant.boilers[B-1].psi') -> value (undefined if absent)
@@ -865,7 +951,17 @@ function getPath(o,path){
   return o;
 }
 // Equipment sections. st = has an R/O/F status. sp = setpoint path, spField = the reading judged against it.
-var SECTIONS=[
+// SITE CONFIG. Everything about one plant that this page needs is one object (sites/<id>/site.json). OSLU's is built in, so the dashboard
+// works with no network; another site's is loaded at start-up and handed to applySite().
+//  sections: equipment sections (st = has an R/O/F status, sp = setpoint path, spField = the reading judged against it, group = cool|heat|shared)
+//  hxNotes: note shown beside an exchanger name     spFields: [path,label] of every setpoint a round records
+//  hxCooling: regex source; exchangers whose name matches serve cooling, all others heating
+//  hxSp: the round field that carries each system's exchanger setpoint     hxOwn: exchangers with their own setpoint {name:{section:id,sp:path,label:words}}
+//  units: the units this plant's readings are entered in, e.g. {temperature:'°F',pressure:'psi'}. Values are always stored as entered; a plant declares its own.
+//  defaultRules: starting flag limits (same shape as DEFAULT_RULES)
+// Section ids 'boilers', 'chillers' and 'hrc' are well-known: the heat recovery chiller card follows them. A site without them simply has no such card.
+var SITE_OSLU={id:'oslu',name:'ONNI South Lake Union',
+sections:[
   {id:'chillers',title:'Chillers',path:'chiller_plant.chillers',group:'cool',st:true,sp:'chiller_plant.cooling_setpoint',spField:'supply_temp'},
   {id:'cwp',title:'Condenser water pumps',path:'condenser_water_pumps',group:'cool',st:true},
   {id:'chx',title:'Cooling heat exchangers',path:'cooling_hx.zones',group:'cool',hx:true,sp:'cooling_hx.hx_setpoint',spField:'supply_temp'},
@@ -881,8 +977,132 @@ var SECTIONS=[
   {id:'bp',title:'DHW booster pumps',path:'dhw_tank.booster_pumps',group:'heat',st:true},
   {id:'hrc',title:'Heat recovery chiller',path:'hrc',group:'shared',single:true},
   {id:'hrcp',title:'HRC pumps',path:'hrc_pumps',group:'shared',st:true}
-];
-var HX_NOTES={'HX-7':'<20','HX-8':'T1 >20','HX-9':'T2 >20','HX-2':'DHW','HX-3':'<20','HX-4':'T1 >20','HX-5':'T2 >20'};
+],
+hxNotes:{'HX-7':'<20','HX-8':'T1 >20','HX-9':'T2 >20','HX-2':'DHW','HX-3':'<20','HX-4':'T1 >20','HX-5':'T2 >20'},
+spFields:[['heating_hx.hx_setpoint','Heating HX setpoint'],['cooling_hx.hx_setpoint','Cooling HX setpoint'],['heating_hx.hx2_setpoint','DHW HX (HX-2) setpoint'],['dhw_tank.tank_setpoint','DHW tank setpoint'],['boiler_plant.heating_setpoint','Boiler heating setpoint'],['chiller_plant.cooling_setpoint','Chiller cooling setpoint']],
+hxCooling:'^HX-[789]$',
+hxSp:{cooling:'cooling_hx.hx_setpoint',heating:'heating_hx.hx_setpoint'},
+hxOwn:{'HX-2':{section:'hhx',sp:'heating_hx.hx2_setpoint',label:'domestic hot water'}},
+units:{temperature:'°F',pressure:'psi'},
+defaultRules:DEFAULT_RULES};
+var SITE=SITE_OSLU, SECTIONS=SITE.sections, HX_NOTES=SITE.hxNotes, SP_FIELDS=SITE.spFields, HX_COOLING_RE=new RegExp(SITE.hxCooling), ROUND_SECTIONS=roundSectionsOf(SECTIONS);
+// the top-level record keys a round file is made of (used to recognise an imported round)
+function roundSectionsOf(secs){var out=[];secs.forEach(function(x){var k=x.path.split('.')[0];if(out.indexOf(k)<0)out.push(k);});return out;}
+function siteProblem(c){
+  if(!c||typeof c!=='object'||Array.isArray(c))return'it is not an object';
+  if(!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(String(c.id||'')))return'it has no valid id';
+  if(!Array.isArray(c.sections)||(!c.sections.length&&c.roundSheet!==false))return'it lists no equipment sections';
+  var seen={};
+  for(var i=0;i<c.sections.length;i++){
+    var x=c.sections[i];
+    if(!x||typeof x.id!=='string'||typeof x.title!=='string'||typeof x.path!=='string'||!/^(cool|heat|shared)$/.test(x.group))return'equipment section '+(i+1)+' is incomplete';
+    if(seen[x.id])return'equipment section id "'+x.id+'" is used twice';
+    seen[x.id]=1;
+  }
+  if(c.hxCooling!==undefined){try{new RegExp(c.hxCooling);}catch(e){return'hxCooling is not a valid pattern';}}
+  if(c.units!==undefined){
+    if(!c.units||typeof c.units!=='object'||Array.isArray(c.units))return'units must be a list of names and units';
+    for(var u in c.units){if(typeof c.units[u]!=='string')return'the unit for "'+u+'" is not text';}
+  }
+  if(c.bas!==undefined){
+    if(!c.bas||typeof c.bas!=='object'||Array.isArray(c.bas))return'bas must be a list of settings';
+    var lim={allowMin:[0,1440],defaultDb:[0,200],activeMin:[-1e9,1e9]};
+    if(c.bas.svc!==undefined){
+      var sv=c.bas.svc;if(!sv||typeof sv!=='object'||Array.isArray(sv))return'bas service limits must be a list';
+      for(var sn in sv){
+        if(sn!=='cooling'&&sn!=='heating')return'bas service "'+sn+'" is not cooling or heating';
+        var so=sv[sn];if(!so||typeof so!=='object')return'bas service "'+sn+'" is not a list of settings';
+        for(var sk in so){
+          if(sk==='tempTol'||sk==='dpTol'){if(typeof so[sk]!=='number'||!isFinite(so[sk])||so[sk]<0||so[sk]>1e6)return'bas "'+sn+'" '+sk+' is not a usable number';}
+          else if(sk==='tempDir'||sk==='dpDir'){if(['above','below','either'].indexOf(so[sk])<0)return'bas "'+sn+'" '+sk+' must be above, below or either';}
+          else return'bas "'+sn+'" setting "'+sk+'" is not known';
+        }
+      }
+    }
+    for(var bk in c.bas){if(bk==='svc')continue;if(!lim[bk])return'bas setting "'+bk+'" is not known';var bv=c.bas[bk];if(typeof bv!=='number'||!isFinite(bv)||bv<lim[bk][0]||bv>lim[bk][1])return'bas setting "'+bk+'" is not a usable number';}
+  }
+  if(c.loops!==undefined){
+    if(!Array.isArray(c.loops))return'loops must be a list';
+    for(var li=0;li<c.loops.length;li++){var lp=c.loops[li];if(!lp||typeof lp.id!=='string'||!lp.id||typeof lp.name!=='string'||!lp.name)return'loop '+(li+1)+' needs an id and a name';}
+  }
+  if(c.exchangers!==undefined){
+    if(!Array.isArray(c.exchangers))return'exchangers must be a list';
+    var ids={};(c.loops||[]).forEach(function(l){ids[l.id]=1;});
+    for(var xi=0;xi<c.exchangers.length;xi++){var ex=c.exchangers[xi];
+      if(!ex||typeof ex.name!=='string'||!ex.name)return'exchanger '+(xi+1)+' has no name';
+      if(ex.service!=='heating'&&ex.service!=='cooling')return'exchanger '+ex.name+' must be heating or cooling';
+      if(ex.loop!==undefined&&!ids[ex.loop])return'exchanger '+ex.name+' names a loop that is not listed';}
+  }
+  if(c.points!==undefined){
+    if(!Array.isArray(c.points))return'points must be a list';
+    for(var pi=0;pi<c.points.length;pi++){var pt=c.points[pi];
+      if(!pt||typeof pt.match!=='string'||!pt.match)return'point rule '+(pi+1)+' has no match pattern';
+      try{new RegExp(pt.match,'i');}catch(e){return'point rule '+(pi+1)+' has an invalid pattern';}
+      if(['ignore','hx_delivery','hx_setpoint','hx_active','svc'].indexOf(pt.role)<0)return'point rule '+(pi+1)+' has an unknown role';
+      if(pt.role==='svc'&&(['cooling','heating'].indexOf(pt.target)<0||['temp','temp_sp','dp','dp_sp','flow','status'].indexOf(pt.kind)<0))return'point rule '+(pi+1)+' needs a service (cooling or heating) and a kind';
+      if(/^hx_/.test(pt.role)&&(typeof pt.target!=='string'||!pt.target))return'point rule '+(pi+1)+' needs an exchanger name';}
+  }
+  return'';
+}
+// Switch this page to a site's config. Call once at start-up, before any state is built. -> {ok} | {ok:false,reason}
+function applySite(c){
+  var bad=siteProblem(c);if(bad)return{ok:false,reason:bad};
+  SITE=c;SECTIONS=c.sections;HX_NOTES=c.hxNotes||{};SP_FIELDS=c.spFields||[];ROUND_SECTIONS=roundSectionsOf(SECTIONS);
+  HX_COOLING_RE=c.hxCooling?new RegExp(c.hxCooling):/$^/;
+  DEFAULT_RULES=Array.isArray(c.defaultRules)?c.defaultRules:[];RULES=clone(DEFAULT_RULES);
+  if(typeof BAS_DEFAULTS!=='undefined'){                                  // a plant's own starting limits sit on top of the shared defaults
+    if(!BAS_BASE)BAS_BASE=clone(BAS_DEFAULTS);
+    BAS_DEFAULTS=clone(BAS_BASE);if(c.bas){if(c.bas.allowMin!==undefined)BAS_DEFAULTS.allowMin=c.bas.allowMin;if(c.bas.defaultDb!==undefined)BAS_DEFAULTS.defaultDb=c.bas.defaultDb;if(c.bas.svc)for(var sn in c.bas.svc)for(var sk in c.bas.svc[sn])BAS_DEFAULTS.svc[sn][sk]=c.bas.svc[sn][sk];}
+    if(typeof DEFAULT_SETTINGS!=='undefined')DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
+  }
+  return{ok:true};
+}
+var BAS_BASE=null;
+// the units this plant's readings are in (OSLU: °F and psi)
+function tUnit(){return SITE&&SITE.units&&SITE.units.temperature||'°F';}
+function pUnit(){return SITE&&SITE.units&&SITE.units.pressure||'psi';}
+function causeUnit(k){return k==='delivery'||k==='temp'?tUnit():(k==='dp'?pUnit():'');}
+// the name of the delivery loop an exchanger feeds, when the plant says (several exchangers can feed one loop)
+function loopOf(name){
+  var ex=(SITE.exchangers||[]).filter(function(x){return x.name===name;})[0];if(!ex||!ex.loop)return'';
+  var lp=(SITE.loops||[]).filter(function(l){return l.id===ex.loop;})[0];return lp?lp.name:'';
+}
+// a plant's own rules for what a BAS point is, matched against the point name (first rule that matches wins). '$1' in a target is the first bracket of the pattern.
+function sitePointRule(header){
+  var rules=SITE.points||[];
+  for(var i=0;i<rules.length;i++){
+    var r=rules[i],m=new RegExp(r.match,'i').exec(String(header||''));if(!m)continue;
+    var ex=function(t){return String(t).replace(/\$(\d)/g,function(_,k){return m[+k]===undefined?'':m[+k];});};
+    if(r.role==='svc')return{role:'svc',target:r.target,kind:r.kind};
+    if(r.role==='ignore')return{role:'ignore',target:''};
+    var o={role:r.role,target:ex(r.target)};if(r.also)o.also=r.also.map(ex);return o;
+  }
+  return null;
+}
+// "HX-3, 4 and 5" from ['HX-3','HX-4','HX-5']; names that do not share a prefix are joined plainly
+function nameRun(ns){
+  if(ns.length<2)return ns.join('');
+  var pre=ns[0].replace(/\d+$/,''),same=ns.every(function(n){return/\d$/.test(n)&&n.replace(/\d+$/,'')===pre;});
+  var parts=same?ns.map(function(n){return n.slice(pre.length);}):ns,head=parts.slice(0,-1).join(', ')+' and '+parts[parts.length-1];
+  return same?pre+head:head;
+}
+// Settings wording about exchangers, built from the site config. OSLU's reads exactly as it always did; a plant with no exchanger of its own gets no HX-2 sentences.
+function hxWording(){
+  var own=Object.keys(SITE.hxOwn||{}),cool=[],heat=[];
+  Object.keys(HX_NOTES).forEach(function(n){if(own.indexOf(n)>=0)return;(hxSystemOf(n)==='cooling'?cool:heat).push(n);});
+  var byNum=function(a,b){return(+a.replace(/\D/g,''))-(+b.replace(/\D/g,''));};cool.sort(byNum);heat.sort(byNum);
+  var tails=function(ns){return ns.map(function(n){return n.replace(/^\D+/,'');}).join(', ');};
+  var ownTxt=own.map(function(n){var l=SITE.hxOwn[n].label;return n+(l?' ('+l+')':'');}),o=own.join('/');
+  return{
+    trust:'Heating'+(own.length?' / DHW':'')+' exchangers: trust a round\'s setpoint for ± (hours)',
+    reads:'Cooling HX'+(cool.length?' ('+tails(cool)+')':'')+' reads the Cooling HX setpoint, heating HX'+(heat.length?' ('+tails(heat)+')':'')+' the Heating HX setpoint'
+      +(own.length?', and '+ownTxt.join(' and ')+' its own '+o+' setpoint (recorded on the round sheet since field app v2.8)':'')
+      +'; change the field if yours differs. For each moment the order is: BAS setpoint trend, then the setpoint recorded in the round, then your custom setpoint history (below)'+(own.length?', then the fixed '+o+' value in Flag limits':'')+'.',
+    history:'For an exchanger whose setpoint is changed in the BAS but is not recorded in the rounds'+(own.length?' ('+o+' before field app v2.8, or any other)':'')+'.',
+    ownNote:own.length?' <b>'+ownTxt[0]+' has its own setpoint</b>, separate from the heating setpoint used by '+nameRun(heat)+'. The round sheet records it (field app v2.8 and later) and a recorded value is always used. The value you enter here is only a fallback for rounds that did not record it, and it applies <b>only from the date you set</b>: rounds before that date have no '+own[0]+' setpoint and are not judged, so an older, different setpoint never creates false flags. For older periods use the custom setpoint history in BAS metrics.':''
+  };
+}
+function hxOwnSection(name){var o=SITE.hxOwn&&SITE.hxOwn[name];return o?(SECTIONS.filter(function(x){return x.id===o.section;})[0]||null):null;}
 var KEY_LABELS={date:'Date',time:'Time',round:'Round',operator:'Operator',shift:'Shift',osa_temp:'OSA temp °F',notes:'Operator notes',cooling_setpoint:'Setpoint °F',heating_setpoint:'Setpoint °F',hx_setpoint:'HX setpoint °F',supply_temp:'Supply °F',valve_pct:'Valve %',running_pump:'Pump',psi:'PSI',hz:'Hz',amps:'Amps',status:'Status',temp:'Temp °F',fire_rate:'Fire %',pct_full_power:'Power %',
   cool_loop_psi:'Loop PSI',heat_loop_psi:'Loop PSI',cool_loop_delivery_temp:'Delivery °F',heat_loop_delivery_temp:'Delivery °F',lead_tower:'Lead tower',ct_setpoint:'Setpoint °F',tower_return_temp:'Return °F',chem_feeder_status:'Chem feeder',ph:'pH',orp_mv:'ORP mV',
   temperature:'Temp °F',conductivity:'Cond. µS/cm',basket_strainer_1_psi:'Strainer 1 PSI',basket_strainer_2_psi:'Strainer 2 PSI',tank_setpoint:'Setpoint °F',system_pressure:'System PSI',
@@ -1029,7 +1249,6 @@ function planRuleEdits(remote,upserts,removes,defaults){
 
 // ---- IMPORT: files saved by the ORIGINAL app (pretty-printed form data, every value is text) -> current record shape ----
 var LEGACY_STRING_KEYS=['lead_tower','chem_feeder_status','mode','running_pump','shift','operator','time','date','filename','unit','pump','zone'];
-var ROUND_SECTIONS=['chiller_plant','condenser_water_pumps','cooling_hx','cool_loop','cooling_tower','boiler_plant','feedwater_pumps','heating_hx','heat_loop','dhw_tank','hrc','hrc_pumps'];
 function legacyValue(key,v){
   if(v===null||v===undefined)return null;
   if(key==='notes')return String(v);
@@ -1069,7 +1288,7 @@ function convertLegacy(obj){
   meta.date=m[1]+'-'+m[2]+'-'+m[3];meta.round=round;delete meta.filename;
   var tm=/^(\d{1,2}):(\d{2})/.exec(String(meta.time||'')),rat;
   try{rat=new Date(y,mo-1,da,tm?+tm[1]:0,tm?+tm[2]:0).toISOString();}catch(e){rat=meta.date+'T00:00:00.000Z';}
-  var out={schema:1,id:'pr-'+m[1]+m[2]+m[3]+'-R'+round+'-i'+hash12(JSON.stringify(obj)),recorded_at:rat,app_version:'import v1 (original app)',meta:meta};
+  var out={schema:1,id:'pr-'+m[1]+m[2]+m[3]+'-R'+round+'-i'+hash12(JSON.stringify(obj)),site_id:STORE.site,recorded_at:rat,app_version:'import v1 (original app)',meta:meta};
   for(var k in rec){if(k!=='meta')out[k]=rec[k];}
   return{ok:true,record:out};
 }
@@ -1908,11 +2127,11 @@ function scoreUptime(o){
 }
 function minutesOf(ms){return Math.round(ms/MIN_MS*10)/10;}
 function r2(v){return typeof v==='number'?Math.round(v*100)/100:null;}
-var CAUSE_NAMES={delivery:'delivery temperature',temp:'supply temperature',dp:'differential pressure',flow:'flow',status:'status',signal:'signal'},CAUSE_UNITS={delivery:'°F',temp:'°F',dp:'psi'};
+var CAUSE_NAMES={delivery:'delivery temperature',temp:'supply temperature',dp:'differential pressure',flow:'flow',status:'status',signal:'signal'},CAUSE_UNITS_UNUSED=0;
 function fmtNum(v){return v===null||v===undefined||isNaN(v)?'?':String(Math.round(v*100)/100);}
 // c = [signal, value, reference, deviation, minutes lost, allowed, reference type]  ->  "supply temperature 56.2 °F vs setpoint 44 °F: 12.2 °F above (allowed 4 °F) for 1440 min"
 function causeText(c,label,unit){
-  var u=unit!==undefined?unit:(CAUSE_UNITS[c[0]]||''),su=u?' '+u:'',rw=c[6]==='low'?'low limit':(c[6]==='high'?'high limit':'setpoint');
+  var u=unit!==undefined?unit:causeUnit(c[0]),su=u?' '+u:'',rw=c[6]==='low'?'low limit':(c[6]==='high'?'high limit':'setpoint');
   return(label||CAUSE_NAMES[c[0]]||c[0])+' '+fmtNum(c[1])+su+' vs '+rw+' '+fmtNum(c[2])+su+': '+fmtNum(Math.abs(c[3]))+su+' '+(c[3]>0?'above':'below')+
     (c[5]?(c[0]==='delivery'?' (deadband ±'+fmtNum(c[5])+su+')':' (allowed '+fmtNum(c[5])+su+')'):'')+' for '+fmtNum(c[4])+' min';
 }
@@ -1994,7 +2213,6 @@ function metricsSizeCheck(list,limitBytes){
 // ---- BAS METRICS: settings, column mapping, and turning uploaded trends into stored daily results ----
 // =====================================================================================
 // which round field carries an exchanger's setpoint, and how long a round's setpoint is trusted (hours either side of the round; null = until the next round, up to 36 h)
-var SP_FIELDS=[['heating_hx.hx_setpoint','Heating HX setpoint'],['cooling_hx.hx_setpoint','Cooling HX setpoint'],['heating_hx.hx2_setpoint','DHW HX (HX-2) setpoint'],['dhw_tank.tank_setpoint','DHW tank setpoint'],['boiler_plant.heating_setpoint','Boiler heating setpoint'],['chiller_plant.cooling_setpoint','Chiller cooling setpoint']];
 var BAS_DEFAULTS={allowMin:30,effTarget:95,uptimeTarget:99.99,minCoverage:90,lossConfirmMin:15,defaultDb:4,keepRuns:40,maxIntervalMin:60,spHoldCoolingH:2,spHoldOtherH:null,hx:{},
   svc:{cooling:{low:null,high:null,tempTol:null,tempDir:'above',dpTol:null,dpDir:'below'},heating:{low:null,high:null,tempTol:null,tempDir:'below',dpTol:null,dpDir:'below'}}};
 function numOr(v,d,lo,hi){var n=typeof v==='number'?v:NaN;return isFinite(n)&&n>=lo&&n<=hi?n:d;}
@@ -2036,8 +2254,8 @@ function fillGaps(primary,fill){
   });
   return out.sort(function(x,y){return x.a-y.a;});
 }
-function hxSystemOf(name){return/^HX-[789]$/.test(name)?'cooling':'heating';}
-function defaultSpField(name){return name==='HX-2'?'heating_hx.hx2_setpoint':(hxSystemOf(name)==='cooling'?'cooling_hx.hx_setpoint':'heating_hx.hx_setpoint');}
+function hxSystemOf(name){return HX_COOLING_RE.test(name)?'cooling':'heating';}
+function defaultSpField(name){var o=SITE.hxOwn&&SITE.hxOwn[name];if(o)return o.sp;return(SITE.hxSp||{})[hxSystemOf(name)]||'';}
 function spFieldLabel(f){var m=SP_FIELDS.filter(function(x){return x[0]===f;})[0];return m?m[1]:f;}
 function hxSettings(bas,name){
   var h=bas.hx[name]||{},none=function(v){return v===null||v===undefined;};
@@ -2047,6 +2265,7 @@ function hxSettings(bas,name){
 function hxNames(records){var out=[];SECTIONS.forEach(function(sec){if(!sec.hx)return;records.forEach(function(r){sectionItems(r,sec).forEach(function(it){if(out.indexOf(it.name)<0)out.push(it.name);});});});return out.sort(function(a,b){return(+a.replace(/\D/g,''))-(+b.replace(/\D/g,''));});}
 // guess what a BAS column is from its header; the answer is only a starting point the person confirms
 function suggestRole(header,known){
+  var site=sitePointRule(header);if(site)return site;
   var h=String(header||''),low=h.toLowerCase().replace(/_/g,' '),m=/hx[\s\-]*0?(\d{1,2})/i.exec(h),name=m?'HX-'+(+m[1]):null;
   if(name&&known.indexOf(name)>=0){
     if(/set\s*-?\s*point|setpt|\bsp\b/.test(low))return{role:'hx_setpoint',target:name};
@@ -2073,12 +2292,12 @@ function roundSetpointSeries(records,name,rules){
 // only for +/- spHoldH hours around each round; a setpoint that changes rarely is held until the next round (at most 36 h).
 // win = {from,to} only to count how many round setpoints fall inside the period.
 function fixedSettingFrom(rules,name){
-  var sec=null;SECTIONS.forEach(function(s){if(s.hx&&s.path.indexOf('heating_hx')===0&&name==='HX-2')sec=s;});
+  var sec=hxOwnSection(name);
   var rule=sec&&rules?findDeltaRule(rules,sec.path+'['+name+'].supply_temp',true):null,ms=rule&&typeof rule.spFrom==='string'&&rule.spFrom?new Date(rule.spFrom).getTime():NaN;
   return isNaN(ms)?-Infinity:ms;
 }
 function fixedSettingValue(rules,name){
-  var sec=null;SECTIONS.forEach(function(s){if(s.hx&&s.path.indexOf('heating_hx')===0&&name==='HX-2')sec=s;});
+  var sec=hxOwnSection(name);
   var rule=sec&&rules?findDeltaRule(rules,sec.path+'['+name+'].supply_temp',true):null;
   return rule&&typeof rule.spValue==='number'?rule.spValue:null;
 }
@@ -2144,7 +2363,7 @@ function computeBas(inp){
     if(res.warn)warnings.push(name+': '+res.warn);
   });
   ['cooling','heating'].forEach(function(svc){
-    var sigs=[],rules=[],SV=svc==='cooling'?'Cooling':'Heating',lim=bas.svc[svc]||{},KN={temp:'supply temperature',dp:'differential pressure',flow:'flow',status:'status'},UN={temp:'°F',dp:'psi'};
+    var sigs=[],rules=[],SV=svc==='cooling'?'Cooling':'Heating',lim=bas.svc[svc]||{},KN={temp:'supply temperature',dp:'differential pressure',flow:'flow',status:'status'},UN={temp:tUnit(),dp:pUnit()};
     ['temp_sp','dp_sp'].forEach(function(k){if(by['svc|'+svc+'|'+k]&&!by['svc|'+svc+'|'+k.slice(0,-3)])warnings.push(SV+' '+KN[k.slice(0,-3)]+' setpoint: there is no measured '+KN[k.slice(0,-3)]+' to compare it with. Ignored.');});
     ['temp','dp','flow','status'].forEach(function(kind){
       var m=merged('svc',svc,kind);if(!m)return;var src=m.src,sig={pts:m.pts,kind:kind};
@@ -2414,6 +2633,46 @@ function missingRowsForExport(reports,typeLabel){
 DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
 // ===== DASH LOGIC END =====
 
+// ===== SITE CONTEXT (start-up only) =====
+// Which plant: ?site=<id> in the link, else the one chosen last time on this browser (oslu-site), else OSLU. A malformed id blocks every read and write.
+// A plant's config is read from sites/<id>/site.json by siteLoad() before its data is loaded (OSLU also has a built-in copy to fall back on).
+var DASH_KEYS=['eqsel','trendlog','ov-open','bas-map'];
+(function(){
+  var want='',fromLink=false;
+  try{want=new URLSearchParams(location.search).get('site')||'';fromLink=!!want;}catch(e){}
+  if(!want){try{want=localStorage.getItem('oslu-site')||'';}catch(e){}}
+  if(want&&!setStoreSite(want)&&fromLink)STORE.blocked=true;
+  moveLegacyKeys(DASH_KEYS);
+})();
+var SITE_READY=false, SITE_SOURCE='', SITE_WARN='';
+// Every plant, OSLU included, takes its setup from sites/<id>/site.json. A copy is kept on this device after each good read.
+// OSLU alone may run without the file (it has a built-in copy), so a plant that has not been migrated yet keeps working: file, then device copy, then built-in.
+// Any other plant needs the file (or, when offline, the device copy). SITE_SOURCE says which one is in use; SITE_WARN is set when a file exists but cannot be used.
+function siteCacheRead(){
+  try{var t=localStorage.getItem(siteKey('site-json'));if(!t)return null;var o=JSON.parse(t);return o&&o.id===STORE.site&&!siteProblem(o)?o:null;}catch(e){return null;}
+}
+function siteCacheWrite(o){try{localStorage.setItem(siteKey('site-json'),JSON.stringify(o));}catch(e){}}
+async function siteLoad(){
+  if(STORE.blocked)return{ok:false,reason:'site'};
+  if(SITE_READY)return{ok:true};
+  var isO=STORE.site==='oslu',r=await storeLoadObject('site.json'),bad='';
+  if(r.ok&&r.missing){
+    if(!isO){STORE.blocked=true;return{ok:false,reason:'site'};}
+  }else if(r.ok){
+    if(r.obj.id!==STORE.site)bad='its id is "'+r.obj.id+'", not "'+STORE.site+'"';
+    else{
+      var a=applySite(r.obj);
+      if(a.ok){siteCacheWrite(r.obj);SITE_SOURCE='file';SITE_READY=true;return{ok:true};}
+      bad=a.reason;
+    }
+  }
+  var c=siteCacheRead();
+  if(c&&applySite(c).ok){SITE_SOURCE='cache';SITE_WARN=bad;SITE_READY=true;return{ok:true};}
+  if(isO){SITE_SOURCE='built-in';SITE_WARN=bad;SITE_READY=true;return{ok:true};}
+  if(bad)return{ok:false,reason:'config',detail:bad};
+  return r;
+}
+
 </script>
 <script>
 (function() {
@@ -2421,12 +2680,13 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   var $ = function(id) { return document.getElementById(id); };
   var TOKEN_KEY = 'oslu-token', ADMIN_KEY = 'oslu-admin', REFRESH_MS = 7 * 60 * 1000, LIMIT_BYTES = 700 * 1024;
   var S = { records: [], fileOf: {}, sizes: {}, rules: RULES, monthsLoaded: 3, lastOk: null, lastErr: null, loadedOnce: false, allMissing: false,
-            nextAt: Date.now() + REFRESH_MS, admin: false, tab: 'over', loading: false, pendUp: {}, pendRm: {}, histShown: 100, rulesFromFile: false, imp: null, eqFilter: '', metMonths: 13, metAll: false, metFull: false, metFail: [], again: false, partialOpen: {}, ovOpen: lsGet('oslu-ov-open', {}), eqSel: lsGet('oslu-eqsel', null), trendLog: lsGet('oslu-trendlog', []), flagMemo: {}, flagFor: null, flagRules: null, xrows: [], xrowsFor: null, xShown: 50, histView: 'rounds', metrics: [], custom: [], noteRecs: [], metricSizes: {}, bas: null,
+            nextAt: Date.now() + REFRESH_MS, admin: false, tab: 'over', loading: false, pendUp: {}, pendRm: {}, histShown: 100, rulesFromFile: false, imp: null, eqFilter: '', metMonths: 13, metAll: false, metFull: false, metFail: [], again: false, partialOpen: {}, ovOpen: lsGet(siteKey('ov-open'), {}), eqSel: lsGet(siteKey('eqsel'), null), trendLog: lsGet(siteKey('trendlog'), []), flagMemo: {}, flagFor: null, flagRules: null, xrows: [], xrowsFor: null, xShown: 50, histView: 'rounds', metrics: [], custom: [], noteRecs: [], metricSizes: {}, bas: null,
             settings: clone(DEFAULT_SETTINGS), settingsFromFile: false, range: { preset: 'latest', from: '', to: '' }, loadAll: false, fullLoaded: false, hcParts: false, hcOpen: false, hcChecksOpen: true,
             mt: { series: [], lim: { L: { min: '', max: '' }, R: { min: '', max: '' } }, norm: false, fit: false, pending: null, msg: '', opts: [], scores: [], sc: { mode: 'eff', trend: '', sptype: 'num', sp: '', db: '', allow: '', low: '', high: '', conf: '' } } };
   var V = { recs: [], nrecs: [], latest: null, now: new Date(), ranged: false, rg: null, n: 30 };
   try { S.admin = localStorage.getItem(ADMIN_KEY) === '1'; } catch (e) {}
   var toastTimer = null;
+  function fileTag() { return SITE.id.toUpperCase(); }      // 'OSLU' for OSLU, so export file names are unchanged there
   function toast(msg, ms) { var t = $('toast'); t.textContent = msg; t.className = 'toast on'; clearTimeout(toastTimer); toastTimer = setTimeout(function() { t.className = 'toast'; }, ms || 3000); }
   var pad2 = function(n) { return String(n).padStart(2, '0'); };
   function fmtWhen(d) { return d ? d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'; }
@@ -2449,6 +2709,12 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     S.loading = true; $('btn-refresh').disabled = true;
     try {
       if (!GH_TOKEN) { S.lastErr = { reason: 'notoken' }; return; }
+      if (!SITE_READY) {
+        var sr = await siteLoad();
+        if (!sr.ok) { S.lastErr = sr; return; }
+        S.rules = RULES; siteChrome();
+        if (SITE_WARN) toast('This plant\'s setup file (site.json) has a problem: ' + SITE_WARN + '. The ' + (SITE_SOURCE === 'cache' ? 'copy kept on this device' : 'built-in setup') + ' is being used.', 9000);
+      }
       var wantAll = S.loadAll; S.loadAll = false;          // this load takes its instruction now; a request made while it runs is kept for the next load
       var files = monthFiles(wantAll ? 72 : S.monthsLoaded, new Date()), items = [], sizes = {}, fileOf = {}, missing = 0, fail = null, run = 0, lastFound = -1, fetched = 0;
       for (var i = 0; i < files.length; i++) {
@@ -2505,7 +2771,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   function openAll() { try { return localStorage.getItem('oslu-open-all') === '1'; } catch (e) { return false; } }          // a developer switch: every dropdown starts open (used by the automatic tests)
   function ovIsOpen(k) { return openAll() || !!S.ovOpen[k]; }
   function ovd(k, title, sub, body) { return '<details class="ovd" data-k="' + k + '"' + (ovIsOpen(k) ? ' open' : '') + '><summary>' + title + (sub ? '<small>' + sub + '</small>' : '') + '</summary><div class="ovdbody">' + body + '</div></details>'; }
-  function trendLog(type, text) { S.trendLog.unshift({ at: Date.now(), type: type, text: text }); if (S.trendLog.length > 100) S.trendLog.length = 100; lsSet('oslu-trendlog', S.trendLog); }
+  function trendLog(type, text) { S.trendLog.unshift({ at: Date.now(), type: type, text: text }); if (S.trendLog.length > 100) S.trendLog.length = 100; lsSet(siteKey('trendlog'), S.trendLog); }
   function renderRangeBar() {
     var bar = $('rangebar'); bar.hidden = S.tab === 'set';
     var rg = rangeFor(S.range.preset, new Date(), S.range), r = S.range;
@@ -2774,7 +3040,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   function exportMissing(kind) {
     var w = basWindow(), subjects = kind === 'up' ? ['Cooling', 'Heating'] : exchangerNamesAll(), rep = missingReport(S.metrics, kind, subjects, w.from, w.to).filter(function(r) { return r.none.length || r.partial.length; });
     if (!rep.length) { toast('Nothing is missing'); return; }
-    downloadBlob('OSLU_missing_data_' + (kind === 'up' ? 'uptime' : 'efficiency') + '_' + stampName() + '.csv', new Blob(['\ufeff' + csvOf(missingRowsForExport(rep, kind === 'up' ? 'Plant Uptime' : 'Plant Efficiency'))], { type: 'text/csv;charset=utf-8' }));
+    downloadBlob(fileTag() + '_missing_data_' + (kind === 'up' ? 'uptime' : 'efficiency') + '_' + stampName() + '.csv', new Blob(['\ufeff' + csvOf(missingRowsForExport(rep, kind === 'up' ? 'Plant Uptime' : 'Plant Efficiency'))], { type: 'text/csv;charset=utf-8' }));
     toast('✓ Downloaded the missing-data list', 3000);
   }
   function scGapWhy(w) { return w === 's' ? 'the setpoint trend has no value yet' : (w === 'o' ? 'excluded' : 'no readings from this trend'); }
@@ -2822,7 +3088,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     var up = '<div class="pad"><button class="btn pri" id="btn-bas-open" title="' + esc(S.admin ? 'Calculates from your BAS trend files and saves the results (not the raw trends).' : 'You can preview a calculation here; saving results needs Admin mode.') + '">Upload BAS trends</button></div>';
     if (!S.metrics.length) return head + metNoteHtml() + tl + '<div class="pad"><p class="note"><b>No BAS results yet.</b> <b>Plant Uptime</b> is the share of time the plant could deliver heating and cooling water to customers, judged on the header supply temperature and loop differential pressure against their setpoints (target ≥ ' + bas.uptimeTarget + '% a year). <b>Plant Efficiency</b> is the share of time each heat exchanger delivered within its deadband around setpoint (target ≥ ' + bas.effTarget + '%), where a short excursion of up to ' + bas.allowMin + ' minutes is treated as a transition and only time past that allowance counts against it. Both need BAS trend files: upload them to calculate.</p></div>' + up + '</div>';
     var h = head + metNoteHtml() + '<div class="basgrid">' + basCardHtml('up', sm, s30) + basCardHtml('eff', sm, s30) + '</div>' + tl;
-    var rows = sm.effSubs.sort().map(function(n) { var x = sm.eff.subjects[n], hs = hxSettings(bas, n), st = basStatus(x.pct, bas.effTarget); return '<tr><td>' + esc(n) + '</td><td><span class="chip b-' + st.c + '">' + st.i + ' ' + fmtPctN(x.pct) + '</span></td><td>' + Math.round(x.out) + ' min</td><td>' + Math.round(x.fg) + ' min</td><td>' + x.xn + '</td><td>±' + (hs.db / 2) + ' °F (' + hs.db + ' °F wide)</td><td>' + hs.allowMin + ' min</td><td>' + (Math.round(coveragePct(x.cov, sm.from, sm.to, 1) * 10) / 10) + '%</td></tr>'; }).join('');
+    var rows = sm.effSubs.sort().map(function(n) { var x = sm.eff.subjects[n], hs = hxSettings(bas, n), st = basStatus(x.pct, bas.effTarget); return '<tr><td>' + esc(n) + (loopOf(n) ? '<br><span class="note">' + esc(loopOf(n)) + '</span>' : '') + '</td><td><span class="chip b-' + st.c + '">' + st.i + ' ' + fmtPctN(x.pct) + '</span></td><td>' + Math.round(x.out) + ' min</td><td>' + Math.round(x.fg) + ' min</td><td>' + x.xn + '</td><td>±' + (hs.db / 2) + ' ' + tUnit() + ' (' + hs.db + ' ' + tUnit() + ' wide)</td><td>' + hs.allowMin + ' min</td><td>' + (Math.round(coveragePct(x.cov, sm.from, sm.to, 1) * 10) / 10) + '%</td></tr>'; }).join('');
     var ex = [];
     sm.effSubs.forEach(function(n) { sm.eff.subjects[n].x.forEach(function(x) { ex.push({ name: n, day: x[0], v: excView(x.slice(1)) }); }); });
     ['Cooling', 'Heating'].forEach(function(n) { var a = sm.ups.filter(function(u2) { return u2.name === n; })[0]; if (a && a.agg.subjects[n]) a.agg.subjects[n].x.forEach(function(x) { ex.push({ name: n + ' service lost', day: x[0], v: excView(x.slice(1)) }); }); });
@@ -2959,7 +3225,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     var recs = V.recs, latest = V.latest, now = V.now, live = !V.ranged, w = recWhen(latest), ms = w ? now - w : 0, lvl = live ? ageLevel(ms) : 'none';
     var week = recs.filter(function(r) { var x = recWhen(r); return x && now - x <= 7 * 86400000 && now - x >= -3600000; }).length, today = recs.filter(function(r) { var x = recWhen(r); return x && x.toDateString() === now.toDateString(); }).length;
     var sc = statusCounts(latest), flags = flagList(latest, S.rules), cfg = 0, within = 0;
-    ['hhx', 'chx'].forEach(function(id) { var sec = SECTIONS.filter(function(x) { return x.id === id; })[0]; hxRows(latest, sec, S.rules).forEach(function(row) { var s = hxStatus(row, sec); if (s.lvl === 'ok' || s.lvl === 'bad') { cfg++; if (s.lvl === 'ok') within++; } }); });
+    ['hhx', 'chx'].forEach(function(id) { var sec = SECTIONS.filter(function(x) { return x.id === id; })[0]; if (!sec) return; hxRows(latest, sec, S.rules).forEach(function(row) { var s = hxStatus(row, sec); if (s.lvl === 'ok' || s.lvl === 'bad') { cfg++; if (s.lvl === 'ok') within++; } }); });
     var bytes = 0, big = false; Object.keys(S.sizes).forEach(function(f) { bytes += S.sizes[f]; if (S.sizes[f] > LIMIT_BYTES) big = true; });
     var t = '', tw = '', te = '', tf = '', td = '';
     t += '<div class="tile ' + lvl + '"><div class="k">' + (live ? 'Last round' : 'Last round in this range') + '</div><div class="v">' + esc(fmtWhen(w)) + '</div><div class="s">Round ' + esc(dv((latest.meta || {}).round)) + ' · ' + esc(dv((latest.meta || {}).operator)) + (live ? ' · ' + esc(ageText(ms)) : '') + '</div>' + (live ? '<span class="chip ' + lvl + '">' + LVL[lvl][0] + ' ' + LVL[lvl][1] + '</span>' : '') + '</div>';
@@ -3396,7 +3662,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     return rows;
   }
   function mtAboutRows(dm) {
-    var rows = [[{ b: 'Item' }, { b: 'Value' }], ['Exported from', 'OSLU district energy dashboard ' + (typeof DASH_VERSION === 'string' ? DASH_VERSION : '')], ['Exported at', { d: Date.now() }], ['Time window of the data', { d: dm.dom[0] }], ['', { d: dm.dom[1] }], ['Rows in the Data sheet', dm.count + (dm.truncated ? ' (truncated at 200,000)' : '')], ['Time values', 'Local wall-clock time as written in the source (no time-zone conversion).']];
+    var rows = [[{ b: 'Item' }, { b: 'Value' }], ['Exported from', fileTag() + ' district energy dashboard ' + (typeof DASH_VERSION === 'string' ? DASH_VERSION : '')], ['Exported at', { d: Date.now() }], ['Time window of the data', { d: dm.dom[0] }], ['', { d: dm.dom[1] }], ['Rows in the Data sheet', dm.count + (dm.truncated ? ' (truncated at 200,000)' : '')], ['Time values', 'Local wall-clock time as written in the source (no time-zone conversion).']];
     S.mt.series.forEach(function(s) { rows.push(['Trend: ' + s.label + (s.unit ? ' (' + s.unit + ')' : ''), (s.src === 'plant' ? 'Plant rounds' : s.src === 'saved' ? 'Saved daily trend' : 'Imported file ' + (s.file || '')) + (s.shiftH ? ', shifted ' + s.shiftH + ' h' : '') + (s.off ? ', offset ' + (s.off > 0 ? '+' : '−') + Math.abs(s.off) + (s.unit ? ' ' + s.unit : '') + ' added to every value' : '') + (s.vis === false ? ' (hidden: not in the Data sheet)' : '')]); });
     var b = S.settings.bas; rows.push(['Efficiency target (%)', b.effTarget], ['Uptime target (% a year)', b.uptimeTarget], ['Default deadband (total)', b.defaultDb], ['Default allowance (min)', b.allowMin]);
     return rows;
@@ -3410,9 +3676,9 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
       var sheets = []; if (S.mt.scores.length) sheets.push({ name: 'Scores', rows: mtScoreRows() }, { name: 'Excursions', rows: mtExcursionRows() });
       var gr = mtGapRows(); if (gr.length > 1) sheets.push({ name: 'Missing data', rows: gr });
       sheets.push({ name: 'Data', rows: dm.rows }, { name: 'About', rows: mtAboutRows(dm) });
-      downloadBlob('OSLU_trends_' + stampName() + '.xlsx', new Blob([xlsxBuild(sheets)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
-    } else if (kind === 'csv') downloadBlob('OSLU_trend_data_' + stampName() + '.csv', new Blob(['\ufeff' + csvOf(dm.rows)], { type: 'text/csv;charset=utf-8' }));
-    else downloadBlob('OSLU_trend_scores_' + stampName() + '.csv', new Blob(['\ufeff' + csvOf(mtScoreRows())], { type: 'text/csv;charset=utf-8' }));
+      downloadBlob(fileTag() + '_trends_' + stampName() + '.xlsx', new Blob([xlsxBuild(sheets)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    } else if (kind === 'csv') downloadBlob(fileTag() + '_trend_data_' + stampName() + '.csv', new Blob(['\ufeff' + csvOf(dm.rows)], { type: 'text/csv;charset=utf-8' }));
+    else downloadBlob(fileTag() + '_trend_scores_' + stampName() + '.csv', new Blob(['\ufeff' + csvOf(mtScoreRows())], { type: 'text/csv;charset=utf-8' }));
     toast('✓ Downloaded' + (dm.truncated ? ' (data truncated at 200,000 rows)' : ''), 3000);
   }
   function tickTxt(v, dp) { return (Math.abs(v) < 1e-9 ? 0 : v).toFixed(dp); }
@@ -3534,7 +3800,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
       if (!hit) SECTIONS.forEach(function(sec) { if (!hit && sec.single && (f.path === sec.path || f.path.indexOf(sec.path + '.') === 0)) hit = sec.id + '|' + sec.title; });
       if (!hit) { loose.push(f.text); return; }
       keys[hit] = true;
-      if (/^(boilers|chillers)\|/.test(hit)) keys['hrc|' + SECTIONS.filter(function(s) { return s.id === 'hrc'; })[0].title] = true;       // the heat recovery chiller works between the two plants
+      var hrcSec = SECTIONS.filter(function(s) { return s.id === 'hrc'; })[0]; if (hrcSec && /^(boilers|chillers)\|/.test(hit)) keys['hrc|' + hrcSec.title] = true;       // the heat recovery chiller works between the two plants
     });
     return { keys: keys, loose: loose };
   }
@@ -3573,11 +3839,11 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   function eqCurrentKeys() { var o = {}; unitList(V.recs).forEach(function(u) { if (eqShown(u)) o[u.sec.id + '|' + u.name] = true; }); otherEquipNames(NR()).forEach(function(nm) { if (eqShown({ sec: { id: 'other' }, name: nm })) o['other|' + nm] = true; }); return o; }
   document.addEventListener('change', function(e) {
     var k = e.target.getAttribute ? e.target.getAttribute('data-eqk') : null; if (!k) return;
-    var o = eqCurrentKeys(); S.eqFocus = ''; if (e.target.checked) o[k] = true; else delete o[k]; S.eqSel = o; lsSet('oslu-eqsel', o); renderEquipment();
+    var o = eqCurrentKeys(); S.eqFocus = ''; if (e.target.checked) o[k] = true; else delete o[k]; S.eqSel = o; lsSet(siteKey('eqsel'), o); renderEquipment();
   });
   document.addEventListener('click', function(e) {
     var b = e.target.closest ? e.target.closest('[data-eqsel]') : null; if (!b) return; var v = b.getAttribute('data-eqsel');
-    S.eqFocus = ''; S.eqSel = v === 'all' ? '*' : (v === 'none' ? {} : null); lsSet('oslu-eqsel', S.eqSel); renderEquipment();
+    S.eqFocus = ''; S.eqSel = v === 'all' ? '*' : (v === 'none' ? {} : null); lsSet(siteKey('eqsel'), S.eqSel); renderEquipment();
   });
 
   // ── HISTORY ───────────────────────────────────────────────────────────────
@@ -3648,7 +3914,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     if (S.xrowsFor !== S.metrics) { S.xrows = allExcursions(S.metrics); S.xrowsFor = S.metrics; }
     var f = excState(); return sortExcursions(S.xrows.filter(function(r) { return excursionMatches(r, f); }), $('x-sort').value, $('x-order').value);
   }
-  function peakText(r) { if (r.peak === null || r.peak === undefined) return '—'; var u2 = CAUSE_UNITS[r.signals && r.signals[0]] || ''; return (r.peak > 0 ? '+' : '') + fmtNum(r.peak) + (u2 ? ' ' + u2 : ''); }
+  function peakText(r) { if (r.peak === null || r.peak === undefined) return '—'; var u2 = causeUnit(r.signals && r.signals[0]); return (r.peak > 0 ? '+' : '') + fmtNum(r.peak) + (u2 ? ' ' + u2 : ''); }
   function renderExcursions() {
     var list = excList(), rows = S.xrows;
     var names = {}; rows.forEach(function(r) { names[r.subject] = 1; });
@@ -3682,8 +3948,8 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   function exportExcursions(kind) {
     var list = excList(); if (!list.length) { toast('Nothing to export'); return; }
     var rows = excursionRowsForExport(list);
-    if (kind === 'xlsx') downloadBlob('OSLU_excursions_' + stampName() + '.xlsx', new Blob([xlsxBuild([{ name: 'Excursions', rows: rows }])], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
-    else downloadBlob('OSLU_excursions_' + stampName() + '.csv', new Blob(['\ufeff' + csvOf(rows)], { type: 'text/csv;charset=utf-8' }));
+    if (kind === 'xlsx') downloadBlob(fileTag() + '_excursions_' + stampName() + '.xlsx', new Blob([xlsxBuild([{ name: 'Excursions', rows: rows }])], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    else downloadBlob(fileTag() + '_excursions_' + stampName() + '.csv', new Blob(['\ufeff' + csvOf(rows)], { type: 'text/csv;charset=utf-8' }));
     toast('✓ Exported ' + list.length + ' row' + (list.length === 1 ? '' : 's'), 3000);
   }
   async function deleteRound(id) {
@@ -3701,7 +3967,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     var dated = plain ? S.noteRecs.filter(function(r) { var d = (r.meta || {}).date || ''; return (!from || d >= from) && (!to || d <= to); }) : [];          // dated notes that belong to no round follow the rounds, with the round columns blank
     if (!list.length && !dated.length) { toast('Nothing to export'); return; }
     var blob = new Blob([recordsToCsv(list.concat(dated), S.rules, { keepZeros: !$('f-blankzero').checked })], { type: 'text/csv;charset=utf-8' }), a = document.createElement('a'), d = new Date();
-    a.href = URL.createObjectURL(blob); a.download = 'OSLU_PlantRounds_' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '.csv';
+    a.href = URL.createObjectURL(blob); a.download = fileTag() + '_PlantRounds_' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '.csv';
     document.body.appendChild(a); a.click(); setTimeout(function() { document.body.removeChild(a); URL.revokeObjectURL(a.href); }, 1000);
     toast('✓ Exported ' + list.length + ' rounds' + (dated.length ? ' and ' + dated.length + ' day' + (dated.length === 1 ? '' : 's') + ' of dated notes' : ''));
   }
@@ -3891,7 +4157,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     var rows = costRows(); if (!rows.length) { toast('No costs to export'); return; }
     var out = [['Date', 'Equipment', 'Parts', 'What was done', 'Cost ($)', 'Time (h)', 'By', 'Reference'].join(',')].concat(rows.map(function(r) { return [r.date, r.equip, r.parts, r.what, r.cost, r.hours === null ? '' : r.hours, r.by, r.ref].map(csvCell).join(','); }));
     var blob = new Blob([out.join('\r\n')], { type: 'text/csv;charset=utf-8' }), a = document.createElement('a'), d = new Date();
-    a.href = URL.createObjectURL(blob); a.download = 'OSLU_EquipmentCosts_' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '.csv';
+    a.href = URL.createObjectURL(blob); a.download = fileTag() + '_EquipmentCosts_' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '.csv';
     document.body.appendChild(a); a.click(); setTimeout(function() { document.body.removeChild(a); URL.revokeObjectURL(a.href); }, 1000);
     toast('✓ Exported ' + rows.length + ' repairs');
   }
@@ -4196,7 +4462,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     var inr = function(v, a, b) { return typeof v === 'number' && isFinite(v) && v >= a && v <= b; };
     if (!inr(o.effTarget, 1, 100) || !inr(o.uptimeTarget, 1, 100)) return 'Targets must be percentages between 1 and 100.';
     if (!inr(o.allowMin, 0, 1440) || !inr(o.lossConfirmMin, 0, 1440)) return 'Time allowances must be between 0 and 1440 minutes.';
-    if (!inr(o.defaultDb, 0, 200)) return 'The deadband must be a width in °F between 0 and 200.';
+    if (!inr(o.defaultDb, 0, 200)) return 'The deadband must be a width in ' + tUnit() + ' between 0 and 200.';
     if (!inr(o.minCoverage, 0, 100)) return 'Minimum data coverage must be a percentage between 0 and 100.';
     if (!inr(o.maxIntervalMin, 0, 1440)) return 'The coarsest data to score must be between 0 and 1440 minutes between readings.';
     var bad = Object.keys(o.hx).filter(function(k) { var h = o.hx[k]; return (h.db !== null && !inr(h.db, 0, 200)) || (h.allowMin !== null && !inr(h.allowMin, 0, 1440)) || (h.spHoldH !== null && !inr(h.spHoldH, 0.25, 72)); });
@@ -4212,7 +4478,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   function histEditorHtml(names, b, dis) {
     return names.map(function(n) {
       var hs = (b.hx[n] && b.hx[n].spHistory) || [];
-      return '<details class="dd"' + (hs.length ? ' open' : '') + '><summary>' + esc(n) + ' · ' + (hs.length ? hs.length + ' change' + (hs.length === 1 ? '' : 's') : 'no history') + '</summary><div class="scrollx"><table><thead><tr><th>Effective from (date and time)</th><th>Setpoint (°F)</th><th></th></tr></thead><tbody data-histbody="' + esc(n) + '">' + hs.map(function(e) { return histRowHtml(n, e, dis); }).join('') + '</tbody></table></div><button class="btn mini" data-hist-add="' + esc(n) + '"' + dis + '>Add a change</button></details>';
+      return '<details class="dd"' + (hs.length ? ' open' : '') + '><summary>' + esc(n) + ' · ' + (hs.length ? hs.length + ' change' + (hs.length === 1 ? '' : 's') : 'no history') + '</summary><div class="scrollx"><table><thead><tr><th>Effective from (date and time)</th><th>Setpoint (' + tUnit() + ')</th><th></th></tr></thead><tbody data-histbody="' + esc(n) + '">' + hs.map(function(e) { return histRowHtml(n, e, dis); }).join('') + '</tbody></table></div><button class="btn mini" data-hist-add="' + esc(n) + '"' + dis + '>Add a change</button></details>';
     }).join('');
   }
   function basSettingsHtml() {
@@ -4222,13 +4488,13 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     var dsel = function(id, label, v) { return '<label>' + label + '<select class="fld" id="' + id + '"' + dis + '>' + [['below', 'below setpoint'], ['above', 'above setpoint'], ['either', 'either direction']].map(function(o) { return '<option value="' + o[0] + '"' + (o[0] === v ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select></label>'; };
     var rows = names.map(function(n) { var h = b.hx[n] || {}; return '<tr><td><b>' + esc(n) + '</b></td><td><input class="fld" type="number" min="0" max="200" step="any" data-bashx="' + esc(n) + '" data-k="db" value="' + (h.db === null || h.db === undefined ? '' : h.db) + '" placeholder="' + b.defaultDb + '" aria-label="Deadband for ' + esc(n) + '"' + dis + '></td><td><input class="fld" type="number" min="0" max="1440" step="any" data-bashx="' + esc(n) + '" data-k="allowMin" value="' + (h.allowMin === null || h.allowMin === undefined ? '' : h.allowMin) + '" placeholder="' + b.allowMin + '" aria-label="Allowance for ' + esc(n) + '"' + dis + '></td><td><select class="fld" data-bashx="' + esc(n) + '" data-k="spField" aria-label="Round setpoint field for ' + esc(n) + '"' + dis + '><option value="">default (' + esc(spFieldLabel(defaultSpField(n))) + ')</option>' + SP_FIELDS.map(function(f) { return '<option value="' + f[0] + '"' + (h.spField === f[0] ? ' selected' : '') + '>' + esc(f[1]) + '</option>'; }).join('') + '</select></td><td><input class="fld" type="number" min="0.25" max="72" step="any" data-bashx="' + esc(n) + '" data-k="spHoldH" value="' + (h.spHoldH === null || h.spHoldH === undefined ? '' : h.spHoldH) + '" placeholder="' + (hxSystemOf(n) === 'cooling' ? (b.spHoldCoolingH === null ? 'next round' : b.spHoldCoolingH) : (b.spHoldOtherH === null ? 'next round' : b.spHoldOtherH)) + '" aria-label="Setpoint trust hours for ' + esc(n) + '"' + dis + '></td></tr>'; }).join('');
     var c = b.svc.cooling, hh = b.svc.heating;
-    return '<div class="card"><h2 class="c">BAS metrics · Plant Uptime &amp; Plant Efficiency</h2><div class="pad note"><b>Plant Efficiency (each exchanger):</b> in spec while its delivery temperature is within the <b>deadband</b> around its setpoint (the total width, so 4 °F means ±2 °F). An excursion outside the deadband is a <i>transition</i> for the first <b>allowance</b> minutes (forgiven); only time past the allowance counts. One exchanger being out of range lowers Plant Efficiency only. <b>Plant Uptime (each service, cooling or heating):</b> judged on the <b>header supply temperature</b> and the <b>differential pressure</b> against their setpoints. A service is lost while either is further from its setpoint than the <b>allowed deviation</b> (in the direction you choose). Like efficiency, the first <b>loss time allowance</b> minutes of each loss are forgiven and only the time past it counts as downtime. These settings apply to the <i>next</i> upload; stored results keep the values used when they were calculated. ' + (S.admin ? '' : '<b>Turn on Admin mode to change them.</b>') + '</div><div class="stgrid">' +
-      num('st-b-eff', 'Plant Efficiency target (%)', b.effTarget, 1, 100, 0.1, 'share of time in deadband') + num('st-b-up', 'Plant Uptime target (% a year)', b.uptimeTarget, 1, 100, 0.001, '99.99% allows about 53 min of downtime a year') + num('st-b-db', 'Default deadband (total °F)', b.defaultDb, 0, 200, 0.5, 'width, centred on setpoint') + num('st-b-allow', 'Default time allowance (min)', b.allowMin, 0, 1440, 1, 'forgiven transition length') + num('st-b-confirm', 'Loss time allowance (min)', b.lossConfirmMin, 0, 1440, 1, 'first N min of a loss forgiven; only time past N is downtime') + num('st-b-cov', 'Minimum data coverage (%)', b.minCoverage, 0, 100, 1, 'below this a score is labelled partial') + num('st-b-maxiv', 'Coarsest data to score (min between readings)', b.maxIntervalMin, 0, 1440, 1, 'trends logged less often are not scored; 0 = score anything') +
-      num('st-b-ct', 'Cooling supply temp: allowed deviation (°F)', c.tempTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-ctd', 'Cooling supply temp is lost when', c.tempDir) + num('st-b-cd', 'Cooling loop DP: allowed deviation (psi)', c.dpTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-cdd', 'Cooling loop DP is lost when', c.dpDir) +
-      num('st-b-ht', 'Heating supply temp: allowed deviation (°F)', hh.tempTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-htd', 'Heating supply temp is lost when', hh.tempDir) + num('st-b-hd', 'Heating loop DP: allowed deviation (psi)', hh.dpTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-hdd', 'Heating loop DP is lost when', hh.dpDir) +
-      num('st-b-shc', 'Cooling exchangers: trust a round\'s setpoint for ± (hours)', b.spHoldCoolingH, 0.25, 72, 'any', 'cooling setpoints reset all day; blank = until the next round') + num('st-b-sho', 'Heating / DHW exchangers: trust a round\'s setpoint for ± (hours)', b.spHoldOtherH, 0.25, 72, 'any', 'blank = hold until the next round (up to 36 h)') +
-      '</div><div class="pad"><b>Per exchanger</b> <span class="note">Leave a box blank to use the default (shown faintly). Exchanger setpoints are not trended by the BAS here, so the setpoint is taken from the plant rounds (a BAS setpoint trend is used instead if you upload one): each round&#39;s setpoint applies for the hours shown, either side of the round, so a cooling setpoint on a reset schedule is only judged near the rounds that recorded it. Cooling HX (7, 8, 9) reads the Cooling HX setpoint, heating HX (3, 4, 5) the Heating HX setpoint, and HX-2 (domestic hot water) its own HX-2 setpoint (recorded on the round sheet since field app v2.8); change the field if yours differs. For each moment the order is: BAS setpoint trend, then the setpoint recorded in the round, then your custom setpoint history (below), then the fixed HX-2 value in Flag limits.</span></div><div class="scrollx set"><table><thead><tr><th>Exchanger</th><th>Deadband (total °F)</th><th>Time allowance (min)</th><th>Round setpoint field</th><th>Trust a round\'s setpoint for ± (hours)</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
-      '<div class="pad"><b>Custom setpoint history</b> <span class="note">For an exchanger whose setpoint is changed in the BAS but is not recorded in the rounds (HX-2 before field app v2.8, or any other). Add a row each time it was changed: from that date and time the setpoint is the value shown, until the next change. Setpoints recorded in the rounds are used first; this history fills the dates before the sheet recorded them, and any gap in the rounds. Used by Plant Efficiency only.</span></div><div class="pad">' + histEditorHtml(names, b, dis) + '</div>' +
+    return '<div class="card"><h2 class="c">BAS metrics · Plant Uptime &amp; Plant Efficiency</h2><div class="pad note"><b>Plant Efficiency (each exchanger):</b> in spec while its delivery temperature is within the <b>deadband</b> around its setpoint (the total width, so ' + b.defaultDb + ' ' + tUnit() + ' means ±' + (b.defaultDb / 2) + ' ' + tUnit() + '). An excursion outside the deadband is a <i>transition</i> for the first <b>allowance</b> minutes (forgiven); only time past the allowance counts. One exchanger being out of range lowers Plant Efficiency only. <b>Plant Uptime (each service, cooling or heating):</b> judged on the <b>header supply temperature</b> and the <b>differential pressure</b> against their setpoints. A service is lost while either is further from its setpoint than the <b>allowed deviation</b> (in the direction you choose). Like efficiency, the first <b>loss time allowance</b> minutes of each loss are forgiven and only the time past it counts as downtime. These settings apply to the <i>next</i> upload; stored results keep the values used when they were calculated. ' + (S.admin ? '' : '<b>Turn on Admin mode to change them.</b>') + '</div><div class="stgrid">' +
+      num('st-b-eff', 'Plant Efficiency target (%)', b.effTarget, 1, 100, 0.1, 'share of time in deadband') + num('st-b-up', 'Plant Uptime target (% a year)', b.uptimeTarget, 1, 100, 0.001, '99.99% allows about 53 min of downtime a year') + num('st-b-db', 'Default deadband (total ' + tUnit() + ')', b.defaultDb, 0, 200, 0.5, 'width, centred on setpoint') + num('st-b-allow', 'Default time allowance (min)', b.allowMin, 0, 1440, 1, 'forgiven transition length') + num('st-b-confirm', 'Loss time allowance (min)', b.lossConfirmMin, 0, 1440, 1, 'first N min of a loss forgiven; only time past N is downtime') + num('st-b-cov', 'Minimum data coverage (%)', b.minCoverage, 0, 100, 1, 'below this a score is labelled partial') + num('st-b-maxiv', 'Coarsest data to score (min between readings)', b.maxIntervalMin, 0, 1440, 1, 'trends logged less often are not scored; 0 = score anything') +
+      num('st-b-ct', 'Cooling supply temp: allowed deviation (' + tUnit() + ')', c.tempTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-ctd', 'Cooling supply temp is lost when', c.tempDir) + num('st-b-cd', 'Cooling loop DP: allowed deviation (psi)', c.dpTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-cdd', 'Cooling loop DP is lost when', c.dpDir) +
+      num('st-b-ht', 'Heating supply temp: allowed deviation (' + tUnit() + ')', hh.tempTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-htd', 'Heating supply temp is lost when', hh.tempDir) + num('st-b-hd', 'Heating loop DP: allowed deviation (psi)', hh.dpTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-hdd', 'Heating loop DP is lost when', hh.dpDir) +
+      num('st-b-shc', 'Cooling exchangers: trust a round\'s setpoint for ± (hours)', b.spHoldCoolingH, 0.25, 72, 'any', 'cooling setpoints reset all day; blank = until the next round') + num('st-b-sho', hxWording().trust, b.spHoldOtherH, 0.25, 72, 'any', 'blank = hold until the next round (up to 36 h)') +
+      '</div><div class="pad"><b>Per exchanger</b> <span class="note">Leave a box blank to use the default (shown faintly). Exchanger setpoints are not trended by the BAS here, so the setpoint is taken from the plant rounds (a BAS setpoint trend is used instead if you upload one): each round&#39;s setpoint applies for the hours shown, either side of the round, so a cooling setpoint on a reset schedule is only judged near the rounds that recorded it. ' + hxWording().reads + '</span></div><div class="scrollx set"><table><thead><tr><th>Exchanger</th><th>Deadband (total ' + tUnit() + ')</th><th>Time allowance (min)</th><th>Round setpoint field</th><th>Trust a round\'s setpoint for ± (hours)</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      '<div class="pad"><b>Custom setpoint history</b> <span class="note">' + hxWording().history + ' Add a row each time it was changed: from that date and time the setpoint is the value shown, until the next change. Setpoints recorded in the rounds are used first; this history fills the dates before the sheet recorded them, and any gap in the rounds. Used by Plant Efficiency only.</span></div><div class="pad">' + histEditorHtml(names, b, dis) + '</div>' +
       '<div class="filters"><button class="btn pri" id="st-save-bas"' + dis + '>Save BAS settings</button><button class="btn" id="st-reset-bas"' + dis + '>Reset to starting values</button></div></div>';
   }
   function settingsExtraHtml() {
@@ -4305,7 +4571,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   function renderSettings() {
     var rs = rulesView(), dis = S.admin ? '' : ' disabled', pend = Object.keys(S.pendUp).length + Object.keys(S.pendRm).length;
     var h = '<div class="card"><h2 class="t">Flag limits</h2><div class="pad note">These limits decide what is flagged on this dashboard and in the field app. Leave a box blank for no limit. They are saved in <b>limits.json</b> on the data branch; field iPads pick up changes the next time they sync. ' + (S.admin ? '' : '<b>Turn on Admin mode (top right) to edit.</b>') + '</div></div>';
-    h += '<div class="card"><h2 class="w">Delivery vs setpoint · allowed difference</h2><div class="pad note">A reading is flagged when it is further below the setpoint than <b>Allowed below</b>, or further above than <b>Allowed above</b>. Units that are Off are skipped. Blank = not flagged yet (the difference is still shown). <b>HX-2 (domestic hot water) has its own setpoint</b>, separate from the heating setpoint used by HX-3, 4 and 5. The round sheet records it (field app v2.8 and later) and a recorded value is always used. The value you enter here is only a fallback for rounds that did not record it, and it applies <b>only from the date you set</b>: rounds before that date have no HX-2 setpoint and are not judged, so an older, different setpoint never creates false flags. For older periods use the custom setpoint history in BAS metrics.</div><div class="scrollx set"><table><thead><tr><th>Reading</th><th>Setpoint</th><th>Allowed below</th><th>Allowed above</th><th>Unit</th><th>On</th></tr></thead><tbody>';
+    h += '<div class="card"><h2 class="w">Delivery vs setpoint · allowed difference</h2><div class="pad note">A reading is flagged when it is further below the setpoint than <b>Allowed below</b>, or further above than <b>Allowed above</b>. Units that are Off are skipped. Blank = not flagged yet (the difference is still shown).' + hxWording().ownNote + '</div><div class="scrollx set"><table><thead><tr><th>Reading</th><th>Setpoint</th><th>Allowed below</th><th>Allowed above</th><th>Unit</th><th>On</th></tr></thead><tbody>';
     rs.filter(function(r) { return r.kind === 'delta'; }).forEach(function(r) {
       h += '<tr><td>' + esc(r.label) + '<br><code>' + esc(r.path) + '</code></td><td>' + (r.fixedSp ? '<input class="fld" type="number" step="0.1" data-id="' + esc(r.id) + '" data-f="spValue" value="' + numAttr(r.spValue) + '" aria-label="Setpoint, ' + esc(r.label) + '"' + dis + '><br><label class="note">Applies from <input class="fld" type="datetime-local" data-id="' + esc(r.id) + '" data-f="spFrom" value="' + esc(r.spFrom || '') + '" aria-label="Applies from, ' + esc(r.label) + '"' + dis + '></label>' + (typeof r.spValue === 'number' ? (r.spFrom ? '<div class="note">Rounds before this date that did not record a setpoint have none, and are not judged.</div>' : '<div class="flagl" role="alert">⚠ No start date: this value is applied to ALL rounds that did not record a setpoint, including older ones that may have had a different setpoint, which can create false flags. Set the date it took effect.</div>') : '') : '<span class="note">recorded each round</span>') + '</td><td><input class="fld" type="number" step="0.1" min="0" data-id="' + esc(r.id) + '" data-f="below" value="' + numAttr(r.below) + '" aria-label="Allowed below setpoint, ' + esc(r.label) + '"' + dis + '></td><td><input class="fld" type="number" step="0.1" min="0" data-id="' + esc(r.id) + '" data-f="above" value="' + numAttr(r.above) + '" aria-label="Allowed above setpoint, ' + esc(r.label) + '"' + dis + '></td><td>' + esc(r.unit || '') + '</td><td><input type="checkbox" data-id="' + esc(r.id) + '" data-f="on"' + (r.on !== false ? ' checked' : '') + dis + ' aria-label="Enabled, ' + esc(r.label) + '"></td></tr>';
     });
@@ -4454,7 +4720,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   }
 
   // ── UPLOAD BAS TRENDS: map columns, preview the calculation, save only the results ───────────────
-  var BAS_ROLES = [['ignore', 'Not used'], ['hx_delivery', 'Exchanger delivery temperature'], ['hx_setpoint', 'Exchanger setpoint'], ['hx_active', 'Exchanger on / active signal'], ['svc_cooling', 'Cooling delivery signal'], ['svc_heating', 'Heating delivery signal'], ['custom', 'Standalone trend (gas, electric, other)']], BAS_MAP_KEY = 'oslu-bas-map';
+  var BAS_ROLES = [['ignore', 'Not used'], ['hx_delivery', 'Exchanger delivery temperature'], ['hx_setpoint', 'Exchanger setpoint'], ['hx_active', 'Exchanger on / active signal'], ['svc_cooling', 'Cooling delivery signal'], ['svc_heating', 'Heating delivery signal'], ['custom', 'Standalone trend (gas, electric, other)']], BAS_MAP_KEY = siteKey('bas-map');
   function basMemory() { try { return JSON.parse(localStorage.getItem(BAS_MAP_KEY) || '{}'); } catch (e) { return {}; } }
   function basColFor(det, v, known, mem) {
     var colName = det.header[v.idx] || ('Column ' + (v.idx + 1)), pn = det.pointName || '', header = pn ? pn + ' · ' + colName : colName;      // files that hold one point each all call the column "Value": remember and show it under the point's name instead
@@ -4463,13 +4729,14 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
     else if (sg.role === 'svc') { role = 'svc_' + sg.target; kind = sg.kind; }
     else { role = sg.role; target = sg.target; }
     var g = function(k) { return m && m[k] !== undefined ? m[k] : ''; };
-    return { idx: v.idx, header: header, label: v.label, role: role, target: target, kind: kind, low: g('low'), high: g('high'), activeMin: g('activeMin'), spValue: g('spValue'), tol: g('tol'), dir: g('dir'), offset: g('offset'), cname: g('cname'), cunit: g('cunit'), cagg: g('cagg') || 'avg', also: (m && m.also) || [], remembered: !!m, count: v.count };
+    var siteAlso = (!m && sg.also) ? sg.also : [], siteActive = (!m && role === 'hx_active' && SITE.bas && SITE.bas.activeMin !== undefined) ? SITE.bas.activeMin : '';
+    return { idx: v.idx, header: header, label: v.label, role: role, target: target, kind: kind, low: g('low'), high: g('high'), activeMin: g('activeMin') !== '' ? g('activeMin') : siteActive, spValue: g('spValue'), tol: g('tol'), dir: g('dir'), offset: g('offset'), cname: g('cname'), cunit: g('cunit'), cagg: g('cagg') || 'avg', also: (m && m.also) || siteAlso, remembered: !!m, count: v.count };
   }
   function basSvcCellHtml(c, d, opt) {
     var svc = c.role === 'svc_cooling' ? 'cooling' : 'heating', lim = S.settings.bas.svc[svc], K = c.kind, num = function(k, label, ph, w) { return ' <label>' + label + '<input class="fld" type="number" step="any" ' + d + ' data-k="' + k + '" value="' + esc(c[k]) + '" placeholder="' + esc(ph) + '" style="width:' + (w || 86) + 'px"></label>'; };
     var h = '<select class="fld" ' + d + ' data-k="kind" aria-label="Kind of signal">' + opt([['temp', 'Supply temperature'], ['temp_sp', 'Supply temperature setpoint'], ['dp', 'Differential pressure'], ['dp_sp', 'Differential pressure setpoint'], ['flow', 'Flow'], ['status', 'Pump / plant status']], K) + '</select>';
     if (K === 'temp' || K === 'dp') {
-      var tolDef = K === 'temp' ? lim.tempTol : lim.dpTol, dirDef = K === 'temp' ? lim.tempDir : lim.dpDir, unit = K === 'temp' ? '°F' : 'psi';
+      var tolDef = K === 'temp' ? lim.tempTol : lim.dpTol, dirDef = K === 'temp' ? lim.tempDir : lim.dpDir, unit = K === 'temp' ? tUnit() : pUnit();
       h += ' <label>Lost when<select class="fld" ' + d + ' data-k="dir">' + opt([['', 'default (' + dirDef + ')'], ['below', 'below setpoint'], ['above', 'above setpoint'], ['either', 'either direction']], c.dir) + '</select></label>' + num('tol', 'by more than (' + unit + ')', tolDef === null ? 'required' : String(tolDef), 90) + num('spValue', 'Setpoint value', 'if no setpoint trend', 110);
     } else if (K === 'flow' || K === 'status') h += num('low', 'Lost below', 'limit') + num('high', 'or above', 'optional');
     else h += ' <span class="note">Upload with its measured signal: it is the setpoint the measured value is compared with.</span>';
@@ -4493,7 +4760,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
         }
         if (c.role === 'hx_setpoint') {                    // a setpoint trend can carry an offset and can serve several exchangers (for example one reset trend for HX-7, 8 and 9)
           var sys = c.target ? hxSystemOf(c.target) : null, others = c.target ? names.filter(function(n) { return n !== c.target && hxSystemOf(n) === sys; }) : [];
-          spx = ' <label>+ offset °F<input class="fld" type="number" step="any" ' + d + ' data-k="offset" value="' + esc(c.offset) + '" placeholder="0" style="width:80px" title="Added to every value of this trend, for example +1.0 when the real setpoint is this trend plus 1.0 °F. Results that use it are labelled estimated."></label>' +
+          spx = ' <label>+ offset ' + tUnit() + '<input class="fld" type="number" step="any" ' + d + ' data-k="offset" value="' + esc(c.offset) + '" placeholder="0" style="width:80px" title="Added to every value of this trend, for example +1.0 when the real setpoint is this trend plus 1.0 °F. Results that use it are labelled estimated."></label>' +
             (others.length ? ' <span class="note">Also use for:</span> ' + others.map(function(n) { return '<label class="chk"><input type="checkbox" ' + d + ' data-also="' + esc(n) + '"' + (c.also && c.also.indexOf(n) >= 0 ? ' checked' : '') + '> ' + esc(n) + '</label>'; }).join(' ') : '');
         }
         return '<tr><td>' + esc(c.header) + (c.remembered ? ' <span class="chip info">remembered</span>' : '') + '</td><td><select class="fld" ' + d + ' data-k="role" aria-label="What this column is">' + opt(BAS_ROLES, c.role) + '</select></td><td>' + tgt + act + spx + '</td></tr>';
@@ -4542,7 +4809,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
         if (c.role === 'svc_cooling' || c.role === 'svc_heating') out.push({ role: 'svc', target: c.role === 'svc_cooling' ? 'cooling' : 'heating', kind: c.kind, pts: pts, low: fl(c.low), high: fl(c.high), spValue: fl(c.spValue), tol: fl(c.tol), dir: c.dir || undefined });
         else if (c.target) {
           var off = c.role === 'hx_setpoint' ? (fl(c.offset) || 0) : 0, shifted = off ? pts.map(function(p) { return [p[0], Math.round((p[1] + off) * 1e6) / 1e6]; }) : pts;
-          var note = off ? 'estimated: ' + (c.label || c.header.split(' · ')[0]) + (off > 0 ? ' + ' : ' − ') + fmtNum(Math.abs(off), 2) + ' °F' : '';
+          var note = off ? 'estimated: ' + (c.label || c.header.split(' · ')[0]) + (off > 0 ? ' + ' : ' − ') + fmtNum(Math.abs(off), 2) + ' ' + tUnit() : '';
           [c.target].concat(c.role === 'hx_setpoint' ? (c.also || []).filter(function(n) { return n !== c.target; }) : []).forEach(function(tg) { out.push({ role: c.role, target: tg, pts: shifted, activeMin: fl(c.activeMin), spNote: note || undefined }); });
         }
       });
@@ -4619,7 +4886,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
       var bas = S.settings.bas;
       h += '<div class="scrollx"><table><thead><tr><th>What</th><th>Result</th><th>Data covered</th><th>Counted against</th><th>Forgiven transitions</th><th>Excursions / losses</th><th>Rules used</th></tr></thead><tbody>' + calc.subjects.map(function(s) {
         var r = s.res, isUp = s.kind === 'up', st = basStatus(r.pct, isUp ? bas.uptimeTarget : bas.effTarget);
-        return '<tr><td><b>' + esc(s.name) + '</b><br><span class="note">' + (isUp ? 'Plant Uptime · ' + s.signals + ' signal' + (s.signals === 1 ? '' : 's') : 'Plant Efficiency · ' + (s.spSource === 'BAS setpoint trend' ? 'setpoint from the BAS trend' : esc(s.spSource)) + (s.judgedPct !== null && s.judgedPct !== undefined && s.judgedPct < 99.5 ? '<br><b>Setpoint known for ' + Math.round(s.judgedPct) + '% of the trend</b>' : '')) + '</span></td><td><span class="chip b-' + st.c + '">' + st.i + ' ' + fmtPctN(r.pct) + '</span></td><td>' + (Math.round(r.cover / MIN_MS / 6) / 10) + ' h<br><span class="note">logged every ' + fmtNum(minutesOf(r.median)) + ' min</span></td><td>' + Math.round(minutesOf(r.counted)) + ' min</td><td>' + (isUp ? '—' : Math.round(minutesOf(r.forgiven)) + ' min') + '</td><td>' + r.excursions.length + '</td><td>' + (isUp ? esc((s.rules || []).join('; ')) + (s.rules && s.rules.length ? '; ' : '') + 'first ' + Math.round(s.confirmMs / MIN_MS) + ' min of a loss forgiven' : '±' + (s.db / 2) + ' °F, allowance ' + Math.round(s.allowMs / MIN_MS) + ' min') + '</td></tr>';
+        return '<tr><td><b>' + esc(s.name) + '</b><br><span class="note">' + (isUp ? 'Plant Uptime · ' + s.signals + ' signal' + (s.signals === 1 ? '' : 's') : 'Plant Efficiency · ' + (s.spSource === 'BAS setpoint trend' ? 'setpoint from the BAS trend' : esc(s.spSource)) + (s.judgedPct !== null && s.judgedPct !== undefined && s.judgedPct < 99.5 ? '<br><b>Setpoint known for ' + Math.round(s.judgedPct) + '% of the trend</b>' : '')) + '</span></td><td><span class="chip b-' + st.c + '">' + st.i + ' ' + fmtPctN(r.pct) + '</span></td><td>' + (Math.round(r.cover / MIN_MS / 6) / 10) + ' h<br><span class="note">logged every ' + fmtNum(minutesOf(r.median)) + ' min</span></td><td>' + Math.round(minutesOf(r.counted)) + ' min</td><td>' + (isUp ? '—' : Math.round(minutesOf(r.forgiven)) + ' min') + '</td><td>' + r.excursions.length + '</td><td>' + (isUp ? esc((s.rules || []).join('; ')) + (s.rules && s.rules.length ? '; ' : '') + 'first ' + Math.round(s.confirmMs / MIN_MS) + ' min of a loss forgiven' : '±' + (s.db / 2) + ' ' + tUnit() + ', allowance ' + Math.round(s.allowMs / MIN_MS) + ' min') + '</td></tr>';
       }).join('') + '</tbody></table></div>';
       h += '<h3 class="sechead">Why each was flagged</h3>' + calc.subjects.map(function(s) {
         var xs = s.res.excursions.slice().sort(function(a, b) { return b.counted - a.counted || b.dur - a.dur; }).slice(0, 12);
@@ -4742,7 +5009,7 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   $('x-csv').addEventListener('click', function() { exportExcursions('csv'); }); $('x-xlsx').addEventListener('click', function() { exportExcursions('xlsx'); });
   document.addEventListener('click', function(e) { var g = e.target.closest ? e.target.closest('[data-goto]') : null; if (g) showTab(g.getAttribute('data-goto')); });
   document.addEventListener('click', function(e) { var b = e.target.closest && e.target.closest('[data-trtog]'); if (!b) return; var key = b.getAttribute('data-trtog'); S.trHide = S.trHide || {}; S.trHide[key] = !S.trHide[key]; drawTrGraph(key.split('|')[0]); });
-  document.addEventListener('toggle', function(e) { var t = e.target; if (t && t.classList && t.classList.contains('partial')) S.partialOpen[t.getAttribute('data-pkey')] = t.open; if (t && t.id === 'hc-checks') S.hcChecksOpen = t.open; if (t && t.classList && (t.classList.contains('ovd') || t.classList.contains('bdet'))) { S.ovOpen[t.getAttribute('data-k')] = t.open; lsSet('oslu-ov-open', S.ovOpen); if (t.open) redrawWide(); } }, true);
+  document.addEventListener('toggle', function(e) { var t = e.target; if (t && t.classList && t.classList.contains('partial')) S.partialOpen[t.getAttribute('data-pkey')] = t.open; if (t && t.id === 'hc-checks') S.hcChecksOpen = t.open; if (t && t.classList && (t.classList.contains('ovd') || t.classList.contains('bdet'))) { S.ovOpen[t.getAttribute('data-k')] = t.open; lsSet(siteKey('ov-open'), S.ovOpen); if (t.open) redrawWide(); } }, true);
   document.addEventListener('click', function(e) {
     var t = e.target.closest ? e.target.closest('[data-hsort],[data-xsort],[data-hv],#btn-exc-full,[data-miss-csv],[data-met]') : null; if (!t) return;
     if (t.hasAttribute('data-met')) { var retry = t.getAttribute('data-met') === 'retry'; S.metAll = !retry || !S.metFull; toast(retry ? 'Trying again…' : 'Loading all saved results…', 2500); load(); return; }
@@ -4783,13 +5050,40 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
       S.pendUp[rule.id] = rule; renderSettings();
     }
   });
+  // The header names the plant (OSLU's text is the page's own) and, when the repo lists more than one, offers a selector.
+  function siteChrome() {
+    if (SITE.id === 'oslu') return;
+    $('site-h1').textContent = SITE.name + ' · District Energy'; document.title = SITE.name + ' Plant Rounds Dashboard';
+  }
+  // Plants that are planned but not set up yet. They show in the selector greyed out, so the switch is visible before the plant exists; as soon as
+  // sites.json lists one, the real entry replaces its placeholder. To add another placeholder, add a line here.
+  var SITES_PLANNED = [{ id: 'cambie-gardens', name: 'Cambie Gardens' }];
+  function renderSiteSelect(listed) {
+    var sel = $('site-sel'), known = (listed && listed.length) ? listed : [{ id: 'oslu', name: 'ONNI South Lake Union' }];
+    if (!known.some(function(x) { return x.id === STORE.site; })) known = known.concat([{ id: STORE.site, name: STORE.site }]);
+    var soon = SITES_PLANNED.filter(function(p) { return !known.some(function(x) { return x.id === p.id; }); });
+    sel.innerHTML = known.map(function(x) { return '<option value="' + esc(x.id) + '"' + (x.id === STORE.site ? ' selected' : '') + '>' + esc(x.name || x.id) + '</option>'; }).join('')
+      + soon.map(function(x) { return '<option value="' + esc(x.id) + '" disabled>' + esc(x.name) + ' (coming soon)</option>'; }).join('');
+    sel.hidden = false;
+  }
+  async function loadSiteList() {
+    var r = await storeLoadObject('sites.json', true);
+    if (!r.ok || r.missing || !Array.isArray(r.obj.sites)) return;
+    renderSiteSelect(r.obj.sites.filter(function(x) { return x && validSiteId(x.id); }));
+  }
+  $('site-sel').addEventListener('change', function() {
+    var sel = $('site-sel'), id = sel.value; if (sel.selectedOptions[0] && sel.selectedOptions[0].disabled) { sel.value = STORE.site; return; }   // a plant that is only planned
+    if (!validSiteId(id)) return;
+    try { localStorage.setItem('oslu-site', id); } catch (e) {}
+    location.href = location.pathname + '?site=' + encodeURIComponent(id);
+  });
   function openTok() { $('tok-state').textContent = GH_TOKEN ? 'A token is saved in this browser (ends in …' + GH_TOKEN.slice(-4) + ').' : 'No token is saved in this browser yet.'; $('tok-in').value = ''; $('tokmodal').hidden = false; $('tok-in').focus(); }
   function closeTok() { $('tokmodal').hidden = true; $('tok-in').value = ''; }
   $('btn-token').addEventListener('click', openTok); $('tok-close').addEventListener('click', closeTok);
   $('tok-save').addEventListener('click', function() {
     var t = $('tok-in').value.trim(); if (t.length < 20) { toast('⚠ That does not look like a token'); return; }
     try { localStorage.setItem(TOKEN_KEY, t); } catch (e) { toast('⚠ Could not store the token in this browser'); return; }
-    GH_TOKEN = t; closeTok(); S.lastErr = null; toast('✓ Token saved'); load();
+    GH_TOKEN = t; closeTok(); S.lastErr = null; toast('✓ Token saved'); load(); loadSiteList();
   });
   $('tok-clear').addEventListener('click', function() { try { localStorage.removeItem(TOKEN_KEY); } catch (e) {} GH_TOKEN = ''; closeTok(); render(); });
   document.addEventListener('visibilitychange', function() { if (document.visibilityState === 'visible' && S.lastOk && Date.now() - S.lastOk > REFRESH_MS) load(); });
@@ -4799,7 +5093,8 @@ DEFAULT_SETTINGS.bas=clone(BAS_DEFAULTS);
   initTip();
   showTab('over'); render();
   setInterval(tick, 1000);
-  if (GH_TOKEN) load();
+  renderSiteSelect(null);
+  if (GH_TOKEN) { load(); loadSiteList(); }
 })();
 </script>
 </body>

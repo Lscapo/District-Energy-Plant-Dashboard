@@ -621,8 +621,34 @@ var GH_TOKEN=''; try{GH_TOKEN=localStorage.getItem('oslu-token')||'';}catch(e){}
 // The page defines GH_REPO ('owner/repo'), GH_BRANCH ('data') and GH_TOKEN (string, may be empty).
 // Every write follows one rule: fetch the CURRENT remote file, apply a small ID-based change
 // to that fresh copy, PUT with the SHA from that same fetch. Local copies are never a write base.
-function ghUrl(file){return 'https://api.github.com/repos/'+GH_REPO+'/contents/'+file+'?ref='+GH_BRANCH;}
-function ghPutUrl(file){return 'https://api.github.com/repos/'+GH_REPO+'/contents/'+file;}
+// STORAGE MODULE. Every read and write of the data repo goes through the functions below, and storePath() is the only place a
+// repo path is built. File names passed in are relative to the current site's folder (STORE.dir); STORE.dir is '' until a site is chosen.
+// STORE.blocked: set when the link names a site that does not exist. Every read and write is then refused, so nothing is ever filed under a mistyped site.
+var STORE={site:'oslu',dir:'sites/oslu/',blocked:false};
+function validSiteId(id){return typeof id==='string'&&/^[a-z0-9]+(-[a-z0-9]+)*$/.test(id);}
+function setStoreSite(id){if(!validSiteId(id))return false;STORE.site=id;STORE.dir='sites/'+id+'/';return true;}
+function storePath(file){return STORE.dir+file;}
+// localStorage key for a value that belongs to one site: oslu:<site>:<name>. Keys shared by every site (token, name, palette) keep their plain oslu-<name> form.
+function siteKey(name){return'oslu:'+STORE.site+':'+name;}
+// One-time move of OSLU's older key names (oslu-<name>, oslu-outbox:<id>) to the per-site names. Unsent rounds move first. A key is copied, read back,
+// and only then removed; if the new key already holds something different the old one is left alone. Safe to run on every start. -> keys moved
+function moveLegacyKeys(names){
+  if(STORE.site!=='oslu')return 0;
+  var moved=0;
+  try{
+    var pairs=[],i,k;
+    for(i=0;i<localStorage.length;i++){k=localStorage.key(i);if(k&&k.indexOf('oslu-outbox:')===0)pairs.push([k,siteKey('outbox:'+k.slice(12))]);}
+    names.forEach(function(n){pairs.push(['oslu-'+n,siteKey(n)]);});
+    pairs.forEach(function(p){
+      var v=localStorage.getItem(p[0]);if(v===null)return;
+      if(localStorage.getItem(p[1])===null)localStorage.setItem(p[1],v);
+      if(localStorage.getItem(p[1])===v){localStorage.removeItem(p[0]);moved++;}
+    });
+  }catch(e){}
+  return moved;
+}
+function ghUrl(path){return 'https://api.github.com/repos/'+GH_REPO+'/contents/'+path+'?ref='+GH_BRANCH;}
+function ghPutUrl(path){return 'https://api.github.com/repos/'+GH_REPO+'/contents/'+path;}
 function monthFile(dateIso){var m=/^(\d{4})-(\d{2})-\d{2}$/.exec(String(dateIso||''));return m?'data-'+m[1]+'-'+m[2]+'.json':null;}
 function b64ToUtf8(b){
   var bin=atob(String(b).replace(/\s/g,''));
@@ -632,6 +658,18 @@ function b64ToUtf8(b){
 }
 function utf8ToB64(s){return btoa(unescape(encodeURIComponent(s)));}
 function stripLocal(e){var c={};for(var k in e){if(k!=='synced')c[k]=e[k];}return c;}
+// Every record written to a plant's folder says which plant it belongs to (site_id, right after id). A record that already names another plant is never written.
+function withSite(r){
+  if(!r||typeof r!=='object'||Array.isArray(r)||r.site_id)return r;
+  var o={},done=false;
+  for(var k in r){o[k]=r[k];if(k==='id'){o.site_id=STORE.site;done=true;}}
+  if(!done)o.site_id=STORE.site;
+  return o;
+}
+function foreignSite(list){
+  for(var i=0;i<list.length;i++){var r=list[i];if(r&&typeof r==='object'&&r.site_id&&r.site_id!==STORE.site)return r.site_id;}
+  return null;
+}
 
 // One timer covers the whole request INCLUDING reading the body (a stalled body hangs forever otherwise)
 async function ghRequest(url,opts,ms){
@@ -649,27 +687,51 @@ function ghHdr(accept,json){
   return h;
 }
 
+// Read one repo path (full path). -> {ok:true,missing:true} | {ok:true,text,sha,size} | {ok:false,reason,status}. Throws on network/parse trouble (callers catch).
+async function ghReadText(path){
+  var r=await ghRequest(ghUrl(path),{headers:ghHdr()},5000);
+  if(r.status===404)return{ok:true,missing:true,sha:null};
+  if(r.status===401)return{ok:false,reason:'auth',status:401};
+  if(!r.ok)return{ok:false,reason:'http',status:r.status};
+  var j=JSON.parse(r.text);
+  var text;
+  if(j.content&&j.encoding!=='none'){
+    text=b64ToUtf8(j.content);
+  }else if(j.size>0){
+    // Contents API returns EMPTY content for files over 1 MB -- fetch the raw body instead
+    var rr=await ghRequest(ghUrl(path),{headers:ghHdr('application/vnd.github.raw+json')},12000);
+    if(!rr.ok)return{ok:false,reason:'http',status:rr.status};
+    text=rr.text;
+  }else{text='';}
+  return{ok:true,text:text,sha:j.sha,size:j.size};
+}
+
+// A list file (rounds, notes, metrics, limits, settings) in the current site's folder
 async function ghFetchRemote(file){
+  if(STORE.blocked)return{ok:false,reason:'site'};
   if(!GH_TOKEN)return{ok:false,reason:'notoken'};
   try{
-    var r=await ghRequest(ghUrl(file),{headers:ghHdr()},5000);
-    if(r.status===404)return{ok:true,list:[],sha:null,missing:true};
-    if(r.status===401)return{ok:false,reason:'auth',status:401};
-    if(!r.ok)return{ok:false,reason:'http',status:r.status};
-    var j=JSON.parse(r.text);
-    var text;
-    if(j.content&&j.encoding!=='none'){
-      text=b64ToUtf8(j.content);
-    }else if(j.size>0){
-      // Contents API returns EMPTY content for files over 1 MB -- fetch the raw body instead
-      var rr=await ghRequest(ghUrl(file),{headers:ghHdr('application/vnd.github.raw+json')},12000);
-      if(!rr.ok)return{ok:false,reason:'http',status:rr.status};
-      text=rr.text;
-    }else{text='[]';}
-    var list=JSON.parse(text);
+    var rd=await ghReadText(storePath(file));
+    if(!rd.ok)return rd;
+    if(rd.missing)return{ok:true,list:[],sha:null,missing:true};
+    var list=JSON.parse(rd.text===''?'[]':rd.text);
     if(!Array.isArray(list))return{ok:false,reason:'format'};
-    if(j.size>10&&list.length===0)return{ok:false,reason:'format'}; // never trust an "empty" read of a non-empty file
-    return{ok:true,list:list,sha:j.sha,size:j.size};
+    if(rd.size>10&&list.length===0)return{ok:false,reason:'format'}; // never trust an "empty" read of a non-empty file
+    return{ok:true,list:list,sha:rd.sha,size:rd.size};
+  }catch(e){return{ok:false,reason:'network',error:String(e)};}
+}
+
+// An object file (sites.json, site.json). root:true reads from the repo root instead of the current site's folder.
+async function storeLoadObject(file,root){
+  if(STORE.blocked&&!root)return{ok:false,reason:'site'};
+  if(!GH_TOKEN)return{ok:false,reason:'notoken'};
+  try{
+    var rd=await ghReadText(root?file:storePath(file));
+    if(!rd.ok)return rd;
+    if(rd.missing)return{ok:true,obj:null,sha:null,missing:true};
+    var obj=rd.text===''?null:JSON.parse(rd.text);
+    if(!obj||typeof obj!=='object'||Array.isArray(obj))return{ok:false,reason:'format'};
+    return{ok:true,obj:obj,sha:rd.sha,size:rd.size};
   }catch(e){return{ok:false,reason:'network',error:String(e)};}
 }
 
@@ -677,7 +739,7 @@ async function ghPut(file,list,sha,message){
   try{
     var body={message:message,content:utf8ToB64(JSON.stringify(list.map(stripLocal))),branch:GH_BRANCH};
     if(sha)body.sha=sha;
-    var w=await ghRequest(ghPutUrl(file),{method:'PUT',headers:ghHdr(null,true),body:JSON.stringify(body)},20000);
+    var w=await ghRequest(ghPutUrl(storePath(file)),{method:'PUT',headers:ghHdr(null,true),body:JSON.stringify(body)},20000);
     if(w.ok)return{ok:true};
     return{ok:false,status:w.status};
   }catch(e){return{ok:false,error:String(e)};} // outcome unknown -- the next attempt re-checks by ID
@@ -685,6 +747,7 @@ async function ghPut(file,list,sha,message){
 
 // mutator(remoteList) -> null (nothing to change) or {list, added, removed}
 async function ghMutate(file,mutator,message){
+  if(STORE.blocked)return{ok:false,reason:'site'};
   if(!GH_TOKEN)return{ok:false,reason:'notoken'};
   for(var attempt=0;attempt<3;attempt++){
     var rem=await ghFetchRemote(file);
@@ -696,8 +759,11 @@ async function ghMutate(file,mutator,message){
     for(var i=0;i<rem.list.length;i++){if(!keep.has(rem.list[i]))lost++;}
     var added=plan.list.length-(rem.list.length-lost);
     if(lost!==(plan.removed||0)||added!==(plan.added||0))return{ok:false,reason:'guard'};
-    var w=await ghPut(file,plan.list,rem.sha,message);
-    if(w.ok)return{ok:true,changed:true,list:plan.list};
+    var foreign=foreignSite(plan.list);if(foreign)return{ok:false,reason:'sitemix',detail:foreign};
+    // records already in the file are written back exactly as they were; only new or changed ones are stamped
+    var old=new Set(rem.list),stamped=plan.list.map(function(r){return old.has(r)?r:withSite(r);});
+    var w=await ghPut(file,stamped,rem.sha,message);
+    if(w.ok)return{ok:true,changed:true,list:stamped};
     if(w.status===409||w.status===422)continue; // someone wrote first: re-fetch, re-apply, retry
     if(w.status===401)return{ok:false,reason:'auth',status:401};
     return{ok:false,reason:w.status?'http':'network',status:w.status};
@@ -716,10 +782,29 @@ async function ghDeleteById(file,id){
   },'Delete round '+id);
 }
 
+// The file names in one repo folder ('' = the repo root, 'sites/oslu' = a site). Used by the one-time migration; the apps name their files directly.
+async function storeList(dir){
+  if(!GH_TOKEN)return{ok:false,reason:'notoken'};
+  try{
+    var r=await ghRequest(ghUrl(dir),{headers:ghHdr()},8000);
+    if(r.status===404)return{ok:true,names:[],missing:true};
+    if(r.status===401)return{ok:false,reason:'auth',status:401};
+    if(!r.ok)return{ok:false,reason:'http',status:r.status};
+    var j=JSON.parse(r.text);if(!Array.isArray(j))return{ok:false,reason:'format'};
+    return{ok:true,names:j.filter(function(e){return e&&e.type==='file';}).map(function(e){return e.name;})};
+  }catch(e){return{ok:false,reason:'network',error:String(e)};}
+}
+
+// The storage module's public names: list-file load, safe merge write, delete by id, object-file load.
+var storeLoad=ghFetchRemote, storeMutate=ghMutate, storeDelete=ghDeleteById;
+
 // Plain-language text for every failure reason (never a generic "offline")
 function ghExplain(r){
   if(!r||r.ok)return '';
   if(r.reason==='notoken')return 'No token set';
+  if(r.reason==='site')return 'This link names a plant that does not exist. Ask for a new link. Nothing was sent';
+  if(r.reason==='sitemix')return 'This file holds records for another plant ('+(r.detail||'unknown')+'). Nothing was written';
+  if(r.reason==='config')return 'This plant\'s setup file (site.json) has a problem: '+(r.detail||'unreadable')+'. Nothing was loaded';
   if(r.reason==='auth')return 'Token rejected (401). Tap Token to change it';
   if(r.reason==='http'){
     if(r.status===403)return 'Token lacks permission, or GitHub rate limit reached (403)';
@@ -864,8 +949,8 @@ function recordFlags(rec){return flagList(rec).map(function(f){return f.text;});
 // ===== RULES END =====
 
 // ===== LOGIC BEGIN (record building, outbox, sync; no DOM) =====
-var APP_VERSION='v2.12 - 2026-12-09';
-var OB_PREFIX='oslu-outbox:';
+var APP_VERSION='v2.14 - 2026-12-28';
+function obPrefix(){return siteKey('outbox:');}   // unsent rounds are kept per site
 
 function newRecordId(dateCompact,round){
   var r='';
@@ -880,7 +965,7 @@ function buildRecord(d,version,nowIso){
   var iso=/^\d{8}$/.test(ds)?ds.slice(0,4)+'-'+ds.slice(4,6)+'-'+ds.slice(6,8):ds;
   rec.meta.date=iso;
   delete rec.meta.filename;
-  var out={schema:1,id:newRecordId(ds,rec.meta.round),recorded_at:nowIso,app_version:version};
+  var out={schema:1,id:newRecordId(ds,rec.meta.round),site_id:STORE.site,recorded_at:nowIso,app_version:version};
   for(var k in rec)out[k]=rec[k];
   return out;
 }
@@ -891,7 +976,7 @@ function obList(){
   try{
     for(var i=0;i<localStorage.length;i++){
       var k=localStorage.key(i);
-      if(k&&k.indexOf(OB_PREFIX)===0){
+      if(k&&k.indexOf(obPrefix())===0){
         try{var r=JSON.parse(localStorage.getItem(k));if(r&&r.id)out.push(r);}catch(e){}
       }
     }
@@ -899,8 +984,8 @@ function obList(){
   out.sort(function(a,b){return String(a.recorded_at).localeCompare(String(b.recorded_at));});
   return out;
 }
-function obAdd(rec){try{localStorage.setItem(OB_PREFIX+rec.id,JSON.stringify(stripLocal(rec)));return true;}catch(e){return false;}}
-function obRemove(id){try{localStorage.removeItem(OB_PREFIX+id);}catch(e){}}
+function obAdd(rec){try{localStorage.setItem(obPrefix()+rec.id,JSON.stringify(stripLocal(rec)));return true;}catch(e){return false;}}
+function obRemove(id){try{localStorage.removeItem(obPrefix()+id);}catch(e){}}
 
 // One batched fetch-merge-PUT per month file. Dedupe by record ID only.
 async function doSync(){
@@ -965,6 +1050,35 @@ function recordSummaryText(rec){
   return lines.join('\n');
 }
 // ===== LOGIC END =====
+
+// ===== SITE CONTEXT (start-up only; not tested through the Node blocks) =====
+// The link chooses the plant: .../OSLU_PlantRound_PWA.html?site=oslu. A link with no ?site= is OSLU, so the icon already on the iPads keeps working.
+// A malformed site id blocks every read and write (see STORE.blocked); a well-formed one is checked against the data repo once online (siteCheck).
+var FIELD_KEYS=['draft-v2','draft-v2-ts','draft-sub','operator','hist-cache','rules'];
+(function(){
+  var want='';try{want=new URLSearchParams(location.search).get('site')||'';}catch(e){}
+  if(want&&!setStoreSite(want))STORE.blocked=true;
+  moveLegacyKeys(FIELD_KEYS);
+})();
+function siteShow(name){
+  try{
+    var h=document.querySelector('.hdr h1');if(h&&name)h.textContent=name;
+    if(name)document.title=name+' Plant Rounds';
+  }catch(e){}
+}
+// Every plant has a site.json in its folder, and this device keeps a copy of the last good one (siteKey('site-json')) so the round form can be built from it
+// with no network. OSLU's form is still the built-in one, so for OSLU the file is only kept, never waited for, and a missing file is no problem.
+// Any other site must have the file: one 404 blocks the app, anything unclear (offline, 5xx) does not.
+async function siteCheck(){
+  if(STORE.blocked)return;
+  var isO=STORE.site==='oslu';
+  if(!isO){try{siteShow(localStorage.getItem(siteKey('name')));}catch(e){}}
+  var r=await storeLoadObject('site.json');
+  if(r.ok&&r.missing){if(!isO)STORE.blocked=true;return;}
+  if(!r.ok||!r.obj||r.obj.id!==STORE.site)return;
+  try{localStorage.setItem(siteKey('site-json'),JSON.stringify(r.obj));}catch(e){}
+  if(!isO&&r.obj.name){siteShow(r.obj.name);try{localStorage.setItem(siteKey('name'),r.obj.name);}catch(e){}}
+}
 </script>
 
 <script>
@@ -1338,7 +1452,7 @@ function recordSummaryText(rec){
 
   // ── DOM HELPERS / STATE ───────────────────────────────────────────────────
   var $ = function(id) { return document.getElementById(id); };
-  var DRAFT_KEY = 'oslu-draft-v2', DRAFT_TS = 'oslu-draft-v2-ts', TOKEN_KEY = 'oslu-token', OP_KEY = 'oslu-operator', HIST_KEY = 'oslu-hist-cache';
+  var DRAFT_KEY = siteKey('draft-v2'), DRAFT_TS = siteKey('draft-v2-ts'), TOKEN_KEY = 'oslu-token', OP_KEY = siteKey('operator'), HIST_KEY = siteKey('hist-cache');
   var META_IDS = ['m-date', 'm-time', 'm-round', 'm-op', 'm-shift'];
   var lastSyncMsg = '', histMsg = '', submitting = false;
   var histRemote = [];
@@ -1368,7 +1482,7 @@ function recordSummaryText(rec){
   // ── RANGE HINTS (inline validation; a warning never blocks saving) ────────
   // Which saved-record path each number input feeds is learned once at startup (probe), so the range rules
   // in limits.json apply to the right inputs without any hand-kept list of field ids.
-  var RULE_BY_ID = {}, ID_PATH = {}, RULES_KEY = 'oslu-rules';
+  var RULE_BY_ID = {}, ID_PATH = {}, RULES_KEY = siteKey('rules');
   function probePaths() {
     var els = document.querySelectorAll('.meta input[type=number],.page:not(#p-hist) input[type=number]'), map = {}, i;
     for (i = 0; i < els.length; i++) { els[i].value = String(1000000 + i + 0.5); map[String(1000000 + i + 0.5)] = els[i].id; }
@@ -1641,7 +1755,7 @@ function recordSummaryText(rec){
   }
 
   // ── SUBMITTED MARKER: the fields stay on screen after Submit, so the page remembers that this form was already sent ──
-  var SUB_KEY = 'oslu-draft-sub', submittedInfo = null;
+  var SUB_KEY = siteKey('draft-sub'), submittedInfo = null;
   function getSubmitted() { try { return JSON.parse(localStorage.getItem(SUB_KEY) || 'null'); } catch (e) { return null; } }
   function timeOf(ts) { return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
 
@@ -1743,7 +1857,10 @@ function recordSummaryText(rec){
   // Startup: the outbox and cached history are loaded BEFORE touching the network
   updateBadge();
   renderHistory();
-  if (obList().length) runSync(); else if (GH_TOKEN) { refreshHistory(); refreshLimits(); }
+  function startNet() { if (obList().length) runSync(); else if (GH_TOKEN) { refreshHistory(); refreshLimits(); } }
+  if (STORE.blocked) startNet();
+  else if (STORE.site === 'oslu') { startNet(); siteCheck().catch(function() {}); }      // OSLU does not wait for its setup file
+  else siteCheck().then(startNet, startNet);
   window.__booted = true;
 
 })();
