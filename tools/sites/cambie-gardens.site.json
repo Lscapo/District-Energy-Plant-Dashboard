@@ -9,6 +9,7 @@
  },
  "hxCooling": "^HX-(7|11)$",
  "bas": {
+  "profile": true,
   "allowMin": 30,
   "defaultDb": 4,
   "activeMin": 26,
