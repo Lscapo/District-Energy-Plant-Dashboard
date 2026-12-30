@@ -937,7 +937,7 @@ function flagList(rec,rules){
 function recordFlags(rec){return flagList(rec).map(function(f){return f.text;});}
 // ===== RULES END =====
 // ===== DASH LOGIC BEGIN (pure, no DOM; tested in Node) =====
-var DASH_VERSION='v1.43 - 2026-12-30';
+var DASH_VERSION='v1.44 - 2026-12-30';
 var NAME_KEYS=['unit','pump','zone'];
 function itemName(it){return(it&&(it.unit||it.pump||it.zone))||'';}
 // getPath(rec,'boiler_plant.boilers[B-1].psi') -> value (undefined if absent)
@@ -2904,7 +2904,7 @@ async function siteLoad(){
     else if (S.lastErr) {
       err = true;
       t = S.loadedOnce ? 'Data is ' + Math.max(1, Math.round((Date.now() - S.lastOk) / 60000)) + ' minutes old. The last refresh failed: ' + ghExplain(S.lastErr) + '.' : 'Could not load data: ' + ghExplain(S.lastErr) + '.';
-    } else if (S.loadedOnce && S.allMissing && !S.records.length) t = 'No data found yet. If rounds have been submitted, check the token, the repo and the data branch (a 404 means missing, or no access).';
+    } else if (S.loadedOnce && S.allMissing && !S.records.length && SITE.roundSheet !== false) t = 'No data found yet. If rounds have been submitted, check the token, the repo and the data branch (a 404 means missing, or no access).';
     b.hidden = !t; b.className = 'banner' + (err ? ' err' : ''); b.textContent = (err ? '⚠ ' : '') + t;
   }
   function renderAlerts() {
@@ -3871,13 +3871,22 @@ async function siteLoad(){
     S.mt.msg = added ? 'Added ' + added + ' trend' + (added === 1 ? '' : 's') + ' from ' + m.file + '. The time axis now fits the imported trend’s dates and plant readings are shown for that same period; untick “Fit the time axis” to follow the page date range instead.' + (skippedBad ? ' Left out ' + skippedBad.toLocaleString() + ' readings the BAS marked down, stale, fault, disabled or null.' : '') + (bad.length ? ' Skipped: ' + bad.join('; ') + '.' : '') : 'Nothing was added: ' + (bad.join('; ') || 'no column was selected') + '.';
     mtRefresh();
   }
-  function exchangerSvg(e) {          // one day of delivery against setpoint (lines) with the valve under it, from the stored blocks
-    var n = e.dl.length, W = 260, H = 70, vals = [], i; for (i = 0; i < n; i++) { if (typeof e.dl[i] === 'number') vals.push(e.dl[i]); if (e.sp && typeof e.sp[i] === 'number') vals.push(e.sp[i]); }
+  function exchangerSvg(e, n) {      // one day of delivery against setpoint (lines) with the valve under it, from the stored blocks; read with hover, touch or the arrow keys like every other chart
+    var nb = e.dl.length, W = 200, H = 70, tu = tUnit(), cls = hxSystemOf(n) === 'cooling' ? 'cool' : 'heat', vals = [], i; for (i = 0; i < nb; i++) { if (typeof e.dl[i] === 'number') vals.push(e.dl[i]); if (e.sp && typeof e.sp[i] === 'number') vals.push(e.sp[i]); }
     if (vals.length < 2) return ''; var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals); if (hi - lo < 20) { lo -= 10; hi += 10; }
-    var X = function(k) { return 4 + (W - 8) * (n > 1 ? k / (n - 1) : 0); }, Y = function(v) { return 4 + (H - 8) * (1 - (v - lo) / (hi - lo)); };
-    var line = function(a, cls) { var d = '', pen = false; for (var k = 0; k < n; k++) { if (typeof a[k] !== 'number') { pen = false; continue; } d += (pen ? 'L' : 'M') + X(k).toFixed(1) + ' ' + Y(a[k]).toFixed(1); pen = true; } return d ? '<path d="' + d + '" fill="none" class="' + cls + '"/>' : ''; };
-    var valve = ''; if (e.vm) for (var k2 = 0; k2 < n; k2++) if (typeof e.vm[k2] === 'number') { var h = Math.max(1, 14 * e.vm[k2] / 1000); valve += '<rect x="' + (X(k2) - 3).toFixed(1) + '" y="' + (H - h).toFixed(1) + '" width="6" height="' + h.toFixed(1) + '" class="xv"/>'; }
-    return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" role="img" aria-label="Delivery against setpoint with valve position, ' + esc(e.d) + '">' + valve + line(e.sp || [], 'xs') + line(e.dl, 'xd') + '</svg>';
+    var X = function(k) { return 4 + (W - 8) * (nb > 1 ? k / (nb - 1) : 0); }, Y = function(v) { return 4 + (H - 20) * (1 - (v - lo) / (hi - lo)); };
+    var line = function(a, c) { var d = '', pen = false; for (var k = 0; k < nb; k++) { if (typeof a[k] !== 'number') { pen = false; continue; } d += (pen ? 'L' : 'M') + X(k).toFixed(1) + ' ' + Y(a[k]).toFixed(1); pen = true; } return d ? '<path d="' + d + '" fill="none" class="' + c + '"/>' : ''; };
+    var valve = ''; if (e.vm) for (var k2 = 0; k2 < nb; k2++) if (typeof e.vm[k2] === 'number') { var h = Math.max(1, 14 * e.vm[k2] / 1000); valve += '<rect x="' + (X(k2) - 2).toFixed(1) + '" y="' + (H - h).toFixed(1) + '" width="4" height="' + h.toFixed(1) + '" class="xv"/>'; }
+    var pts = [], last = null, f1 = function(v) { return fmtNum(v / 10, 1); }, sg = function(v) { return (v > 0 ? '+' : v < 0 ? '−' : '') + fmtNum(Math.abs(v) / 10, 1); };
+    for (i = 0; i < nb; i++) if (typeof e.dl[i] === 'number') {
+      var when = new Date(dayStartMs(e.d) + i * (e.pb || 60) * 60000), sp = e.sp && typeof e.sp[i] === 'number' ? e.sp[i] : null, vm = e.vm && typeof e.vm[i] === 'number' ? e.vm[i] : null;
+      var lines = ['Delivery ' + f1(e.dl[i]) + ' ' + tu]; if (sp !== null) lines.push('Setpoint ' + f1(sp) + ' ' + tu + ' (' + sg(e.dl[i] - sp) + ')'); if (vm !== null) lines.push('Valve ' + f1(vm) + '%');
+      if (e.dmin && e.dmax && typeof e.dmin[i] === 'number' && typeof e.dmax[i] === 'number') lines.push('Within the period: ' + sg(e.dmin[i]) + ' to ' + sg(e.dmax[i]) + ' ' + tu + ' from setpoint');
+      pts.push({ x: X(i), y: Y(e.dl[i]), html: '<b>' + esc(fmtFull(when)) + '</b>' + lines.map(function(l) { return '<div>' + esc(l) + '</div>'; }).join('') + '<div class="tipsub">' + esc(n) + ' · average for the ' + esc((e.pb || 60) === 60 ? 'hour' : (e.pb + ' minutes')) + '</div>' }); last = i;
+    }
+    if (!pts.length) return '';
+    var id = regChart(W, pts);
+    return '<svg class="spark" data-chart="' + id + '" tabindex="0" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(n + ' delivery against setpoint with valve position, ' + dayLabel(e.d) + '. Hover, touch and drag, or use the arrow keys to read values.') + '">' + valve + line(e.sp || [], 'xs') + line(e.dl, 'l-act l-' + cls) + '<circle class="dot-' + cls + '" cx="' + X(last).toFixed(1) + '" cy="' + Y(e.dl[last]).toFixed(1) + '" r="3.5"/>' + MARK(4, H - 4, 4.5) + '</svg>';
   }
   function exchangerCardsHtml() {          // one card per exchanger from the stored BAS results; needs no round sheet
     var names = exchangerNamesAll(); if (!names.length) return '';
@@ -3887,7 +3896,7 @@ async function siteLoad(){
       var cur = c.cur ? '<dt>Latest delivery</dt><dd>' + r1(c.cur.dl, 1) + ' ' + esc(tu) + (c.cur.sp !== null ? ' against setpoint ' + r1(c.cur.sp, 1) + ' (' + (c.cur.dl - c.cur.sp >= 0 ? '+' : '') + r1(c.cur.dl - c.cur.sp, 1) + ')' : '') + '</dd>' + (c.cur.vm !== null ? '<dt>Valve</dt><dd>' + r1(c.cur.vm, 0) + '%</dd>' : '') + '<dt>As of</dt><dd>' + esc(dayLabel(c.cur.day)) + ' ' + esc(c.cur.hhmm) + ' (hourly average)</dd>' : '<dt>Latest delivery</dt><dd>No stored day profile yet. Upload the trends again to add it.</dd>';
       return '<div class="ucard"><h3><span>' + esc(n) + '</span><span class="chip ' + st.c + '">' + st.i + ' ' + esc(st.t) + '</span></h3>' + (lp ? '<div class="cap">' + esc(lp) + '</div>' : '') +
         '<dl><dt>Efficiency, ' + esc(w.label) + '</dt><dd>' + pc(c.pct) + ' (' + c.days + ' day' + (c.days === 1 ? '' : 's') + ')</dd><dt>Last 30 days</dt><dd>' + pc(c.pct30) + '</dd><dt>Excursions</dt><dd>' + c.xn + '</dd>' + cur + '</dl>' +
-        (c.last ? exchangerSvg(c.last) + '<div class="cap">' + esc(dayLabel(c.last.d)) + ': delivery (solid), setpoint (dashed), valve (bars)</div>' : '') + '</div>';
+        (c.last ? exchangerSvg(c.last, n) + '<div class="cap">' + esc(dayLabel(c.last.d)) + ': delivery (solid), setpoint (dashed), valve (bars). Hover, touch or use the arrow keys to read it.</div>' : '') + '</div>';
     });
     return '<h2 class="deeper" id="eqx">Heat exchangers (BAS)</h2><div class="ucards">' + cards.join('') + '</div>';
   }
