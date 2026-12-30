@@ -936,7 +936,7 @@ function flagList(rec,rules){
 function recordFlags(rec){return flagList(rec).map(function(f){return f.text;});}
 // ===== RULES END =====
 // ===== DASH LOGIC BEGIN (pure, no DOM; tested in Node) =====
-var DASH_VERSION='v1.41 - 2026-12-29';
+var DASH_VERSION='v1.42 - 2026-12-30';
 var NAME_KEYS=['unit','pump','zone'];
 function itemName(it){return(it&&(it.unit||it.pump||it.zone))||'';}
 // getPath(rec,'boiler_plant.boilers[B-1].psi') -> value (undefined if absent)
@@ -1040,7 +1040,10 @@ function siteProblem(c){
       try{new RegExp(pt.match,'i');}catch(e){return'point rule '+(pi+1)+' has an invalid pattern';}
       if(['ignore','hx_delivery','hx_setpoint','hx_active','svc'].indexOf(pt.role)<0)return'point rule '+(pi+1)+' has an unknown role';
       if(pt.role==='svc'&&(['cooling','heating'].indexOf(pt.target)<0||['temp','temp_sp','dp','dp_sp','flow','status'].indexOf(pt.kind)<0))return'point rule '+(pi+1)+' needs a service (cooling or heating) and a kind';
-      if(/^hx_/.test(pt.role)&&(typeof pt.target!=='string'||!pt.target))return'point rule '+(pi+1)+' needs an exchanger name';}
+      if(/^hx_/.test(pt.role)&&(typeof pt.target!=='string'||!pt.target))return'point rule '+(pi+1)+' needs an exchanger name';
+      if(pt.validMin!==undefined&&(typeof pt.validMin!=='number'||!isFinite(pt.validMin)))return'point rule '+(pi+1)+' has a validMin that is not a number';
+      if(pt.validMax!==undefined&&(typeof pt.validMax!=='number'||!isFinite(pt.validMax)))return'point rule '+(pi+1)+' has a validMax that is not a number';
+      if(typeof pt.validMin==='number'&&typeof pt.validMax==='number'&&pt.validMin>pt.validMax)return'point rule '+(pi+1)+' has validMin above validMax';}
   }
   return'';
 }
@@ -1073,9 +1076,11 @@ function sitePointRule(header){
   for(var i=0;i<rules.length;i++){
     var r=rules[i],m=new RegExp(r.match,'i').exec(String(header||''));if(!m)continue;
     var ex=function(t){return String(t).replace(/\$(\d)/g,function(_,k){return m[+k]===undefined?'':m[+k];});};
-    if(r.role==='svc')return{role:'svc',target:r.target,kind:r.kind};
     if(r.role==='ignore')return{role:'ignore',target:''};
-    var o={role:r.role,target:ex(r.target)};if(r.also)o.also=r.also.map(ex);return o;
+    var o=r.role==='svc'?{role:'svc',target:r.target,kind:r.kind}:{role:r.role,target:ex(r.target)};
+    if(r.role!=='svc'&&r.also)o.also=r.also.map(ex);
+    if(typeof r.validMin==='number')o.validMin=r.validMin;if(typeof r.validMax==='number')o.validMax=r.validMax;
+    return o;
   }
   return null;
 }
@@ -3071,6 +3076,7 @@ async function siteLoad(){
     ivs.forEach(function(a) { if (a.ivMin !== null) { lo = lo === null ? a.ivMin : Math.min(lo, a.ivMin); hi = hi === null ? a.ivMax : Math.max(hi, a.ivMax); } });
     if (lo !== null) h += '<div class="s">Data logged every ' + (lo === hi ? fmtNum(lo) : fmtNum(lo) + '–' + fmtNum(hi)) + ' min' + (hi > allow / 3 ? ' · readings this far apart are less precise (a single reading stands for the whole interval)' : '') + '</div>';
     h += '<div class="s">' + (p30 === null ? 'Last 30 days: no BAS data' : 'Last 30 days: ' + fmtPctN(p30)) + '</div>';
+    if (run0 && run0.cfg && run0.cfg.ignored && run0.cfg.ignored.length) h += '<div class="s">Readings ignored as outside the valid range (last upload): ' + esc(run0.cfg.ignored.map(function(x) { return x.what + ' (' + x.text + ')'; }).join('; ')) + '</div>';
     if (!isUp && run0 && run0.cfg && run0.cfg.sp) h += '<div class="s"><b>Setpoint ' + esc(run0.cfg.sp.map(function(x) { return x.targets.join(', ') + ' ' + x.note; }).join('; ')) + '</b></div>';
     if (!isUp) h += '<div class="s">Results use the deadbands and allowances that were set when each file was uploaded; re-upload to recalculate after changing them.</div>';
     return main + '<details class="bdet" data-k="bdet-' + kind + '"' + (ovIsOpen('bdet-' + kind) ? ' open' : '') + '><summary>Details</summary>' + h + '</details></div>';
@@ -4490,8 +4496,8 @@ async function siteLoad(){
     var c = b.svc.cooling, hh = b.svc.heating;
     return '<div class="card"><h2 class="c">BAS metrics · Plant Uptime &amp; Plant Efficiency</h2><div class="pad note"><b>Plant Efficiency (each exchanger):</b> in spec while its delivery temperature is within the <b>deadband</b> around its setpoint (the total width, so ' + b.defaultDb + ' ' + tUnit() + ' means ±' + (b.defaultDb / 2) + ' ' + tUnit() + '). An excursion outside the deadband is a <i>transition</i> for the first <b>allowance</b> minutes (forgiven); only time past the allowance counts. One exchanger being out of range lowers Plant Efficiency only. <b>Plant Uptime (each service, cooling or heating):</b> judged on the <b>header supply temperature</b> and the <b>differential pressure</b> against their setpoints. A service is lost while either is further from its setpoint than the <b>allowed deviation</b> (in the direction you choose). Like efficiency, the first <b>loss time allowance</b> minutes of each loss are forgiven and only the time past it counts as downtime. These settings apply to the <i>next</i> upload; stored results keep the values used when they were calculated. ' + (S.admin ? '' : '<b>Turn on Admin mode to change them.</b>') + '</div><div class="stgrid">' +
       num('st-b-eff', 'Plant Efficiency target (%)', b.effTarget, 1, 100, 0.1, 'share of time in deadband') + num('st-b-up', 'Plant Uptime target (% a year)', b.uptimeTarget, 1, 100, 0.001, '99.99% allows about 53 min of downtime a year') + num('st-b-db', 'Default deadband (total ' + tUnit() + ')', b.defaultDb, 0, 200, 0.5, 'width, centred on setpoint') + num('st-b-allow', 'Default time allowance (min)', b.allowMin, 0, 1440, 1, 'forgiven transition length') + num('st-b-confirm', 'Loss time allowance (min)', b.lossConfirmMin, 0, 1440, 1, 'first N min of a loss forgiven; only time past N is downtime') + num('st-b-cov', 'Minimum data coverage (%)', b.minCoverage, 0, 100, 1, 'below this a score is labelled partial') + num('st-b-maxiv', 'Coarsest data to score (min between readings)', b.maxIntervalMin, 0, 1440, 1, 'trends logged less often are not scored; 0 = score anything') +
-      num('st-b-ct', 'Cooling supply temp: allowed deviation (' + tUnit() + ')', c.tempTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-ctd', 'Cooling supply temp is lost when', c.tempDir) + num('st-b-cd', 'Cooling loop DP: allowed deviation (psi)', c.dpTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-cdd', 'Cooling loop DP is lost when', c.dpDir) +
-      num('st-b-ht', 'Heating supply temp: allowed deviation (' + tUnit() + ')', hh.tempTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-htd', 'Heating supply temp is lost when', hh.tempDir) + num('st-b-hd', 'Heating loop DP: allowed deviation (psi)', hh.dpTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-hdd', 'Heating loop DP is lost when', hh.dpDir) +
+      num('st-b-ct', 'Cooling supply temp: allowed deviation (' + tUnit() + ')', c.tempTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-ctd', 'Cooling supply temp is lost when', c.tempDir) + num('st-b-cd', 'Cooling loop DP: allowed deviation (' + pUnit() + ')', c.dpTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-cdd', 'Cooling loop DP is lost when', c.dpDir) +
+      num('st-b-ht', 'Heating supply temp: allowed deviation (' + tUnit() + ')', hh.tempTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-htd', 'Heating supply temp is lost when', hh.tempDir) + num('st-b-hd', 'Heating loop DP: allowed deviation (' + pUnit() + ')', hh.dpTol, 0, 100000, 'any', 'from its setpoint') + dsel('st-b-hdd', 'Heating loop DP is lost when', hh.dpDir) +
       num('st-b-shc', 'Cooling exchangers: trust a round\'s setpoint for ± (hours)', b.spHoldCoolingH, 0.25, 72, 'any', 'cooling setpoints reset all day; blank = until the next round') + num('st-b-sho', hxWording().trust, b.spHoldOtherH, 0.25, 72, 'any', 'blank = hold until the next round (up to 36 h)') +
       '</div><div class="pad"><b>Per exchanger</b> <span class="note">Leave a box blank to use the default (shown faintly). Exchanger setpoints are not trended by the BAS here, so the setpoint is taken from the plant rounds (a BAS setpoint trend is used instead if you upload one): each round&#39;s setpoint applies for the hours shown, either side of the round, so a cooling setpoint on a reset schedule is only judged near the rounds that recorded it. ' + hxWording().reads + '</span></div><div class="scrollx set"><table><thead><tr><th>Exchanger</th><th>Deadband (total ' + tUnit() + ')</th><th>Time allowance (min)</th><th>Round setpoint field</th><th>Trust a round\'s setpoint for ± (hours)</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
       '<div class="pad"><b>Custom setpoint history</b> <span class="note">' + hxWording().history + ' Add a row each time it was changed: from that date and time the setpoint is the value shown, until the next change. Setpoints recorded in the rounds are used first; this history fills the dates before the sheet recorded them, and any gap in the rounds. Used by Plant Efficiency only.</span></div><div class="pad">' + histEditorHtml(names, b, dis) + '</div>' +
@@ -4730,7 +4736,7 @@ async function siteLoad(){
     else { role = sg.role; target = sg.target; }
     var g = function(k) { return m && m[k] !== undefined ? m[k] : ''; };
     var siteAlso = (!m && sg.also) ? sg.also : [], siteActive = (!m && role === 'hx_active' && SITE.bas && SITE.bas.activeMin !== undefined) ? SITE.bas.activeMin : '';
-    return { idx: v.idx, header: header, label: v.label, role: role, target: target, kind: kind, low: g('low'), high: g('high'), activeMin: g('activeMin') !== '' ? g('activeMin') : siteActive, spValue: g('spValue'), tol: g('tol'), dir: g('dir'), offset: g('offset'), cname: g('cname'), cunit: g('cunit'), cagg: g('cagg') || 'avg', also: (m && m.also) || siteAlso, remembered: !!m, count: v.count };
+    return { idx: v.idx, header: header, label: v.label, role: role, target: target, kind: kind, low: g('low'), high: g('high'), activeMin: g('activeMin') !== '' ? g('activeMin') : siteActive, validMin: m ? g('validMin') : (sg.validMin !== undefined ? sg.validMin : ''), validMax: m ? g('validMax') : (sg.validMax !== undefined ? sg.validMax : ''), spValue: g('spValue'), tol: g('tol'), dir: g('dir'), offset: g('offset'), cname: g('cname'), cunit: g('cunit'), cagg: g('cagg') || 'avg', also: (m && m.also) || siteAlso, remembered: !!m, count: v.count };
   }
   function basSvcCellHtml(c, d, opt) {
     var svc = c.role === 'svc_cooling' ? 'cooling' : 'heating', lim = S.settings.bas.svc[svc], K = c.kind, num = function(k, label, ph, w) { return ' <label>' + label + '<input class="fld" type="number" step="any" ' + d + ' data-k="' + k + '" value="' + esc(c[k]) + '" placeholder="' + esc(ph) + '" style="width:' + (w || 86) + 'px"></label>'; };
@@ -4753,6 +4759,7 @@ async function siteLoad(){
         var tgt = hx ? '<select class="fld" ' + d + ' data-k="target" aria-label="Which exchanger">' + names.map(function(n) { return '<option' + (n === c.target ? ' selected' : '') + '>' + esc(n) + '</option>'; }).join('') + '<option value=""' + (!c.target ? ' selected' : '') + '>Choose…</option></select>'
           : sv ? basSvcCellHtml(c, d, opt) : (c.role === 'hx_active' ? '' : '<span class="note">—</span>');
         var act = c.role === 'hx_active' ? ' <label>Active when ≥<input class="fld" type="number" step="any" ' + d + ' data-k="activeMin" value="' + esc(c.activeMin) + '" placeholder="0.5" style="width:80px"></label>' : '';
+        var rng = (c.role === 'ignore' || c.role === 'custom' || c.role === 'hx_active') ? '' : ' <label title="Readings outside this range are treated as no data (never as a loss). The number ignored is shown in the result and kept with the upload.">Ignore readings below<input class="fld" type="number" step="any" ' + d + ' data-k="validMin" value="' + esc(c.validMin) + '" placeholder="none" style="width:80px"></label> <label>or above<input class="fld" type="number" step="any" ' + d + ' data-k="validMax" value="' + esc(c.validMax) + '" placeholder="none" style="width:80px"></label>';
         var spx = '';
         if (c.role === 'custom') {
           var known = cuNames();
@@ -4763,7 +4770,7 @@ async function siteLoad(){
           spx = ' <label>+ offset ' + tUnit() + '<input class="fld" type="number" step="any" ' + d + ' data-k="offset" value="' + esc(c.offset) + '" placeholder="0" style="width:80px" title="Added to every value of this trend, for example +1.0 when the real setpoint is this trend plus 1.0 °F. Results that use it are labelled estimated."></label>' +
             (others.length ? ' <span class="note">Also use for:</span> ' + others.map(function(n) { return '<label class="chk"><input type="checkbox" ' + d + ' data-also="' + esc(n) + '"' + (c.also && c.also.indexOf(n) >= 0 ? ' checked' : '') + '> ' + esc(n) + '</label>'; }).join(' ') : '');
         }
-        return '<tr><td>' + esc(c.header) + (c.remembered ? ' <span class="chip info">remembered</span>' : '') + '</td><td><select class="fld" ' + d + ' data-k="role" aria-label="What this column is">' + opt(BAS_ROLES, c.role) + '</select></td><td>' + tgt + act + spx + '</td></tr>';
+        return '<tr><td>' + esc(c.header) + (c.remembered ? ' <span class="chip info">remembered</span>' : '') + '</td><td><select class="fld" ' + d + ' data-k="role" aria-label="What this column is">' + opt(BAS_ROLES, c.role) + '</select></td><td>' + tgt + act + rng + spx + '</td></tr>';
       }).join('');
       return '<div class="mtmap"><b>' + esc(f.name) + '</b> · ' + f.det.rowCount.toLocaleString() + ' rows' + (f.det.pointName ? ' · point “' + esc(f.det.pointName) + '”' : '') + (f.det.badStatus ? '<div class="note"><label class="chk"><input type="checkbox" data-skipbad="' + fi + '"' + (f.skipBad !== false ? ' checked' : '') + '> Skip the ' + f.det.badStatus.toLocaleString() + ' readings the BAS marked down, stale, fault, disabled or null (recommended: they are not real measurements, and their value is usually 0). Skipped readings count as missing time.</label></div>' : '') + '<div class="scrollx"><table><thead><tr><th>Column</th><th>What it is</th><th>Which one / how it is judged</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
     }).join('');
@@ -4798,14 +4805,20 @@ async function siteLoad(){
     $('bas-map').innerHTML = basMapHtml(); $('bas-calc').disabled = !B.files.some(function(f) { return f.cols; });
   }
   function basSeries() {
-    var out = [], mem = basMemory(), fl = function(v) { var n = v === '' || v === undefined ? NaN : parseFloat(v); return isFinite(n) ? n : undefined; };
+    var out = [], rejects = [], mem = basMemory(), fl = function(v) { var n = v === '' || v === undefined ? NaN : parseFloat(v); return isFinite(n) ? n : undefined; };
     S.bas.files.forEach(function(f) {
       if (!f.cols) return;
       f.cols.forEach(function(c) {
         if (c.role === 'ignore') return;
-        mem[c.header] = { role: c.role, target: c.target, kind: c.kind, low: c.low, high: c.high, activeMin: c.activeMin, spValue: c.spValue, tol: c.tol, dir: c.dir, offset: c.offset, also: c.also, cname: c.cname, cunit: c.cunit, cagg: c.cagg };
+        mem[c.header] = { role: c.role, target: c.target, kind: c.kind, low: c.low, high: c.high, activeMin: c.activeMin, validMin: c.validMin, validMax: c.validMax, spValue: c.spValue, tol: c.tol, dir: c.dir, offset: c.offset, also: c.also, cname: c.cname, cunit: c.cunit, cagg: c.cagg };
         if (c.role === 'custom') return;
         var pts = buildPoints(f.det, c.idx, f.det.order, 0, { skipBad: f.skipBad !== false }).pts;
+        var vmin = fl(c.validMin), vmax = fl(c.validMax);
+        if (vmin !== undefined || vmax !== undefined) {
+          var kept = [], nlo = 0, nhi = 0; pts.forEach(function(p) { if (vmin !== undefined && p[1] < vmin) nlo++; else if (vmax !== undefined && p[1] > vmax) nhi++; else kept.push(p); });
+          if (nlo || nhi) rejects.push({ what: c.label || c.header.split(' · ')[0], below: nlo, above: nhi, min: vmin, max: vmax, unit: (c.role === 'svc_cooling' || c.role === 'svc_heating') ? (/dp|flow/.test(c.kind) ? (c.kind === 'flow' ? '' : pUnit()) : tUnit()) : (c.role === 'hx_delivery' || c.role === 'hx_setpoint' ? tUnit() : '') });
+          pts = kept;
+        }
         if (c.role === 'svc_cooling' || c.role === 'svc_heating') out.push({ role: 'svc', target: c.role === 'svc_cooling' ? 'cooling' : 'heating', kind: c.kind, pts: pts, low: fl(c.low), high: fl(c.high), spValue: fl(c.spValue), tol: fl(c.tol), dir: c.dir || undefined });
         else if (c.target) {
           var off = c.role === 'hx_setpoint' ? (fl(c.offset) || 0) : 0, shifted = off ? pts.map(function(p) { return [p[0], Math.round((p[1] + off) * 1e6) / 1e6]; }) : pts;
@@ -4815,6 +4828,7 @@ async function siteLoad(){
       });
     });
     try { localStorage.setItem(BAS_MAP_KEY, JSON.stringify(mem)); } catch (e) {}
+    out.rejects = rejects;
     return out;
   }
   function planOf(f, files) {
@@ -4859,6 +4873,8 @@ async function siteLoad(){
     try {
       var calc = series.length ? computeBas({ series: series, bas: S.settings.bas, records: S.records, rules: S.rules, coMaxHoldMin: $('bas-type').value === 'cov' ? 360 : undefined }) : { from: null, to: null, subjects: [], warnings: [] }, by = $('bas-by').value.trim(), at = new Date().toISOString();
       var meta = { at: at, by: by, files: B.files.filter(function(f) { return f.det; }).map(function(f) { return { name: f.name, rows: f.det.rowCount }; }), cfg: { allowMin: S.settings.bas.allowMin, lossConfirmMin: S.settings.bas.lossConfirmMin, defaultDb: S.settings.bas.defaultDb } };
+      var ign = (series.rejects || []).map(function(r) { var parts = []; if (r.below) parts.push(fmtNum(r.below) + ' below ' + fmtNum(r.min) + (r.unit ? ' ' + r.unit : '')); if (r.above) parts.push(fmtNum(r.above) + ' above ' + fmtNum(r.max) + (r.unit ? ' ' + r.unit : '')); return { what: r.what, text: parts.join(', ') }; });
+      if (ign.length) { meta.cfg.ignored = ign; ign.forEach(function(x) { calc.warnings.push(x.what + ': ' + x.text + ' reading(s) ignored as outside the valid range (counted as no data, not as a loss).'); }); }
       var spn = {}; calc.subjects.forEach(function(s) { if (s.spNote) (spn[s.spNote] = spn[s.spNote] || []).push(s.name); }); var spl = Object.keys(spn).map(function(k) { return { note: k, targets: spn[k] }; }); if (spl.length) meta.cfg.sp = spl;
       B.calc = calc; B.files_out = calc.subjects.length ? basFiles(calc, meta) : {}; B.plans = {}; B.checkErr = '';
       B.cust = cser.map(function(c) { var cd = customDaily(c.pts, c.agg); return { name: c.name, unit: c.unit, agg: c.agg, days: cd.days, resets: cd.resets }; });
