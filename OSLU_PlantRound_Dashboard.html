@@ -140,6 +140,7 @@ tbody tr:nth-child(even) td{background:var(--teal-alt);}
 .ucard .oos{margin:-12px -12px 8px;padding:6px 12px;background:var(--danger);color:var(--on-solid);font-weight:700;font-size:13px;}
 .ucard dl{display:grid;grid-template-columns:auto auto;gap:2px 10px;font-size:13px;margin:8px 0;}
 .ucard dt{color:var(--text2);}.ucard dd{font-weight:700;text-align:right;font-variant-numeric:tabular-nums;}
+.ucard svg .xd{stroke:var(--s1);stroke-width:2}.ucard svg .xs{stroke:var(--s2);stroke-width:1.6;stroke-dasharray:5 3}.ucard svg .xv{fill:var(--s5);opacity:.35}
 .spark{display:block;width:100%;height:auto;touch-action:pan-y;cursor:crosshair;}
 .cap{font-size:12px;color:var(--text3);}
 .filters{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:flex-end;padding:12px 16px;border-bottom:1px solid var(--border);}
@@ -936,7 +937,7 @@ function flagList(rec,rules){
 function recordFlags(rec){return flagList(rec).map(function(f){return f.text;});}
 // ===== RULES END =====
 // ===== DASH LOGIC BEGIN (pure, no DOM; tested in Node) =====
-var DASH_VERSION='v1.42 - 2026-12-30';
+var DASH_VERSION='v1.43 - 2026-12-30';
 var NAME_KEYS=['unit','pump','zone'];
 function itemName(it){return(it&&(it.unit||it.pump||it.zone))||'';}
 // getPath(rec,'boiler_plant.boilers[B-1].psi') -> value (undefined if absent)
@@ -1007,6 +1008,7 @@ function siteProblem(c){
   if(c.bas!==undefined){
     if(!c.bas||typeof c.bas!=='object'||Array.isArray(c.bas))return'bas must be a list of settings';
     var lim={allowMin:[0,1440],defaultDb:[0,200],activeMin:[-1e9,1e9]};
+    if(c.bas.profile!==undefined&&typeof c.bas.profile!=='boolean')return'bas profile must be true or false';
     if(c.bas.svc!==undefined){
       var sv=c.bas.svc;if(!sv||typeof sv!=='object'||Array.isArray(sv))return'bas service limits must be a list';
       for(var sn in sv){
@@ -1019,7 +1021,7 @@ function siteProblem(c){
         }
       }
     }
-    for(var bk in c.bas){if(bk==='svc')continue;if(!lim[bk])return'bas setting "'+bk+'" is not known';var bv=c.bas[bk];if(typeof bv!=='number'||!isFinite(bv)||bv<lim[bk][0]||bv>lim[bk][1])return'bas setting "'+bk+'" is not a usable number';}
+    for(var bk in c.bas){if(bk==='svc'||bk==='profile')continue;if(!lim[bk])return'bas setting "'+bk+'" is not known';var bv=c.bas[bk];if(typeof bv!=='number'||!isFinite(bv)||bv<lim[bk][0]||bv>lim[bk][1])return'bas setting "'+bk+'" is not a usable number';}
   }
   if(c.loops!==undefined){
     if(!Array.isArray(c.loops))return'loops must be a list';
@@ -2131,6 +2133,92 @@ function scoreUptime(o){
   return{gaps:upGaps,cover:cover,counted:downMs,forgiven:forgiven,pct:cover?100*(cover-downMs)/cover:null,excursions:outages,perDay:perDay,median:worstMed,from:from,to:to,warn:coarseWarning(worstMed,o.confirmMs)};
 }
 function minutesOf(ms){return Math.round(ms/MIN_MS*10)/10;}
+
+// ---- STORED DAY PROFILE (per exchanger): what the delivery, setpoint and valve did through the day, one value per block of PROFILE_BLOCK_MIN minutes ----
+// The judged minutes stay in cov/out; this is only for looking at. Switched on per plant (site.json: bas.profile = true).
+var PROFILE_BLOCK_MIN=60;
+function r1(v){return typeof v!=='number'||isNaN(v)?'—':String(Math.round(v*10)/10);}
+function tenths(v){return typeof v==='number'&&isFinite(v)?Math.round(v*10):null;}
+// o: {pts:[[ms,value]] delivery readings, sp:number|{pts}|{ivs}, act:{pts,min}|null, from, to, blockMin, maxHoldMs?}
+// -> {dayKey:{pb, dl, sp, vm, dmin, dmax, va}} ; each array is aligned by block number (null = no data); dl/sp/vm = block means, dmin/dmax = lowest and highest
+// (delivery minus setpoint) over every reading in the block; all in tenths. va = minutes the valve was at or above its active level.
+function buildProfile(o){
+  var bm=o.blockMin||PROFILE_BLOCK_MIN,bms=bm*MIN_MS,days={};
+  function day(t){
+    var k=dayKeyOf(t),d=days[k];
+    if(!d){var ds=dayStartMs(k),nb=Math.ceil((nextDayMs(ds)-ds)/bms);d=days[k]={ds:ds,nb:nb,dl:[],sp:[],vm:[],dev:[],va:0};for(var i=0;i<nb;i++){d.dl.push(null);d.sp.push(null);d.vm.push(null);d.dev.push(null);}}
+    return d;
+  }
+  function blk(d,t){return Math.min(d.nb-1,Math.max(0,Math.floor((t-d.ds)/bms)));}
+  function addMean(arr,i,v){var c=arr[i];if(!c)arr[i]=[v,1];else{c[0]+=v;c[1]++;}}
+  var spi=null,j=0;
+  if(o.sp&&typeof o.sp==='object')spi=o.sp.ivs||holdIntervals(o.sp.pts,Infinity,Infinity);
+  (o.pts||[]).forEach(function(p){
+    var t=p[0];if(t<o.from||t>=o.to)return;
+    var d=day(t),i=blk(d,t),sv=null;
+    if(typeof o.sp==='number')sv=o.sp;
+    else if(spi){while(j<spi.length&&spi[j].b<=t)j++;if(j<spi.length&&spi[j].a<=t)sv=spi[j].v;}
+    addMean(d.dl,i,p[1]);
+    if(sv!==null){addMean(d.sp,i,sv);var dv=p[1]-sv,c=d.dev[i];if(!c)d.dev[i]=[dv,dv];else{if(dv<c[0])c[0]=dv;if(dv>c[1])c[1]=dv;}}
+  });
+  if(o.act&&o.act.pts&&o.act.pts.length){
+    var min=o.act.min,am=o.act.pts,amed=medianInterval(am),amh=o.maxHoldMs||Math.max(3*amed,15*MIN_MS);
+    am.forEach(function(p){if(p[0]<o.from||p[0]>=o.to)return;var d=day(p[0]);addMean(d.vm,blk(d,p[0]),p[1]);});
+    clipIv(holdIntervals(am,amh,Math.min(amh,amed||amh)),o.from,o.to).forEach(function(x){
+      if(!(x.v>=min))return;
+      var a=x.a;while(a<x.b){var k=dayKeyOf(a),e=Math.min(x.b,nextDayMs(dayStartMs(k)));day(a).va+=e-a;a=e;}
+    });
+  }
+  var out={};
+  Object.keys(days).forEach(function(k){
+    var d=days[k],mean=function(a){return a.map(function(c){return c?tenths(c[0]/c[1]):null;});},has=function(a){return a.some(function(v){return v!==null;});};
+    var e={pb:bm,dl:mean(d.dl),sp:mean(d.sp),vm:mean(d.vm),dmin:d.dev.map(function(c){return c?tenths(c[0]):null;}),dmax:d.dev.map(function(c){return c?tenths(c[1]):null;}),va:Math.round(d.va/MIN_MS)};
+    if(!has(e.dl)&&!has(e.vm))return;
+    ['sp','vm','dmin','dmax'].forEach(function(f){if(!has(e[f]))delete e[f];});
+    out[k]=e;
+  });
+  return out;
+}
+// the block values of a stored day as [ms, value] points, one per block that has data, placed at the middle of the block. field: dl sp vm dmin dmax
+function profilePoints(entries,name,field){
+  var pts=[];
+  (entries||[]).forEach(function(e){
+    if(!e||e.k!=='eff'||e.s!==name||!e.pb||!Array.isArray(e[field]))return;
+    var ds=dayStartMs(e.d),bms=e.pb*MIN_MS;
+    e[field].forEach(function(v,i){if(typeof v==='number')pts.push([ds+i*bms+bms/2,v/10]);});
+  });
+  return pts.sort(function(a,b){return a[0]-b[0];});
+}
+var PROFILE_FIELDS=[['dl','delivery','temp'],['sp','setpoint','temp'],['vm','valve','%'],['dmin','deviation, lowest in the hour','temp'],['dmax','deviation, highest in the hour','temp']];
+// the saved-trend choices for the Multi-trend box: each exchanger's daily efficiency, and (where a profile is stored) its delivery, setpoint, valve and deviation. group = exchanger name.
+function savedExchangerOptions(entries,tu){
+  var names=[],has={};
+  (entries||[]).forEach(function(e){if(e&&e.k==='eff'&&e.s&&e.d){if(names.indexOf(e.s)<0)names.push(e.s);if(e.pb)has[e.s]=1;}});
+  names.sort();
+  var out=[];
+  names.forEach(function(n){
+    out.push({path:'saved:eff|'+n,label:n+' · efficiency (daily %)',unit:'%',group:n});
+    if(has[n])PROFILE_FIELDS.forEach(function(f){out.push({path:'saved:pf|'+n+'|'+f[0],label:n+' · '+f[1]+(f[2]==='%'?' (%)':f[2]==='temp'&&tu?' ('+tu+')':''),unit:f[2]==='temp'?tu:'%',group:n});});
+  });
+  return out;
+}
+// one exchanger's daily efficiency as points at midday
+function exchangerDailyPoints(entries,name){
+  var pts=[];
+  (entries||[]).forEach(function(e){if(e&&e.k==='eff'&&e.s===name&&e.d&&e.cov>0)pts.push([dayStartMs(e.d)+12*3600000,Math.round(1e4*100*(e.cov-e.out)/e.cov)/1e4]);});
+  return pts.sort(function(a,b){return a[0]-b[0];});
+}
+// what an exchanger's card shows, from the stored results only (no round sheet needed)
+function exchangerCardData(entries,name,from,to,from30,to30){
+  var a=aggregateMetrics(entries,'eff',from,to,[name]),b=aggregateMetrics(entries,'eff',from30,to30,[name]),s=a.subjects[name],s30=b.subjects[name],last=null;
+  (entries||[]).forEach(function(e){if(e&&e.k==='eff'&&e.s===name&&e.pb&&e.d<=to&&(!last||e.d>last.d))last=e;});
+  var cur=null;
+  if(last){
+    for(var i=last.dl.length-1;i>=0;i--)if(typeof last.dl[i]==='number'){
+      cur={day:last.d,block:i,pb:last.pb,hhmm:p2(Math.floor(i*last.pb/60))+':'+p2(i*last.pb%60),dl:last.dl[i]/10,sp:last.sp&&typeof last.sp[i]==='number'?last.sp[i]/10:null,vm:last.vm&&typeof last.vm[i]==='number'?last.vm[i]/10:null};break;}
+  }
+  return{name:name,pct:s?s.pct:null,pct30:s30?s30.pct:null,days:s?s.days:0,xn:s?s.xn:0,x:s?s.x:[],cur:cur,last:last};
+}
 function r2(v){return typeof v==='number'?Math.round(v*100)/100:null;}
 var CAUSE_NAMES={delivery:'delivery temperature',temp:'supply temperature',dp:'differential pressure',flow:'flow',status:'status',signal:'signal'},CAUSE_UNITS_UNUSED=0;
 function fmtNum(v){return v===null||v===undefined||isNaN(v)?'?':String(Math.round(v*100)/100);}
@@ -2144,15 +2232,17 @@ function causeText(c,label,unit){
 function excView(x){return x.length>=5&&Array.isArray(x[4])?{hhmm:x[0],dur:x[1],counted:x[2],peak:x[3],causes:x[4]}:{hhmm:x[0],dur:x[1],counted:null,peak:x[2],causes:[]};}
 // ---- stored results: one small entry per subject per day (compact; the raw trends are never stored) ----
 // {id:'d|eff|HX-5|2026-10-05', k:'eff'|'up', s:'HX-5', d:'2026-10-05', cov:minutes covered, out:minutes counted against, fg:minutes forgiven, n:samples, xn:excursions, x:[[startHHMM, durMin, peak]]}
-function dayEntries(kind,subject,res,runAt){
-  var out=[];
-  Object.keys(res.perDay).sort().forEach(function(k){
-    var d=res.perDay[k];if(!d.cov&&!(d.g&&d.g.length))return;
+function dayEntries(kind,subject,res,runAt,profile){
+  var out=[],dayKeys=Object.keys(res.perDay);
+  if(profile)Object.keys(profile).forEach(function(k){if(dayKeys.indexOf(k)<0)dayKeys.push(k);});
+  dayKeys.sort().forEach(function(k){
+    var d=res.perDay[k]||{cov:0,out:0,fg:0,n:0,x:[],g:[]},pf=profile&&profile[k];if(!pf&&!d.cov&&!(d.g&&d.g.length))return;
     var ex=d.x.slice().sort(function(a,b){return b.counted-a.counted;}).slice(0,8).sort(function(a,b){return a.a-b.a;}).map(function(e){var t=new Date(e.a);return[p2(t.getHours())+p2(t.getMinutes()),minutesOf(e.dur),minutesOf(e.counted),e.peak,e.causes||[]];});
     var hm=function(m){m=Math.min(1440,Math.max(0,m));return p2(Math.floor(m/60))+p2(m%60);},                 // minutes from midnight -> 'HHMM' (1440 -> '2400')
         gs=(d.g||[]).slice().sort(function(a,b){return(b.e-b.s)-(a.e-a.s);}).slice(0,6).sort(function(a,b){return a.s-b.s;}).map(function(g){return[hm(g.s),hm(g.e),g.w];});
     var ent={id:'d|'+kind+'|'+subject+'|'+k,k:kind,s:subject,d:k,cov:minutesOf(d.cov),out:minutesOf(d.out),fg:minutesOf(d.fg),n:d.n,xn:d.x.length,x:ex,iv:minutesOf(res.median||0),at:runAt};
     if(gs.length){ent.g=gs;if((d.g||[]).length>gs.length)ent.gn=d.g.length;}
+    if(pf)Object.keys(pf).forEach(function(f){ent[f]=pf[f];});
     out.push(ent);
   });
   return out;
@@ -2334,7 +2424,7 @@ function mergePoints(list){
 // inputs: {series:[{role,target,kind,pts,low,high,activeMin}], bas, records, rules, coMaxHoldMin?}
 // -> {from,to,subjects:[{kind,name,res,db,allowMs,spSource,confirmMs}], warnings:[...]}
 function computeBas(inp){
-  var bas=inp.bas,warnings=[],subjects=[],all=[];
+  var bas=inp.bas,warnings=[],subjects=[],all=[],profOnly=[];
   inp.series.forEach(function(s){if(s.pts.length)all.push(s);});
   if(!all.length)return{from:null,to:null,subjects:[],warnings:['No readable data in the selected columns.']};
   var tmin=Infinity,tmax=-Infinity;all.forEach(function(s){tmin=Math.min(tmin,s.pts[0][0]);tmax=Math.max(tmax,s.pts[s.pts.length-1][0]+Math.max(medianInterval(s.pts),MIN_MS));});
@@ -2361,9 +2451,11 @@ function computeBas(inp){
       else{warnings.push(name+': no setpoint is known. Upload its setpoint trend, record it in the rounds (field: '+spFieldLabel(h.spField)+'), or enter a custom setpoint history in Settings. Skipped.');return;}
     }
     var res=scoreDeadband({pts:dl.pts,sp:spv,db:h.db,allowMs:h.allowMin*MIN_MS,from:from,to:to,gapTo:gapTo,active:act?{pts:act.pts,min:act.src.activeMin>0?act.src.activeMin:0.5}:null,maxHoldMs:maxHold});
+    if(!res.cover&&inp.profileBlockMin){profOnly.push({name:name,why:act?'o':'s',profile:buildProfile({pts:dl.pts,sp:spv,act:act?{pts:act.pts,min:act.src.activeMin>0?act.src.activeMin:0.5}:null,from:from,to:Math.max(to,gapTo),blockMin:inp.profileBlockMin,maxHoldMs:maxHold})});}
     if(!res.cover){warnings.push(name+': none of this trend could be judged: no setpoint is known for the period it covers ('+(fromRounds?'the rounds recorded one only outside it, or too far from it in time':'the setpoint source does not cover it')+'). Skipped.');return;}
     var judged=res.trendCover?100*res.cover/res.trendCover:null;
-    subjects.push({kind:'eff',name:name,res:res,db:h.db,allowMs:h.allowMin*MIN_MS,spSource:spSrc,spNote:spNote,judgedPct:judged});
+    var prof=inp.profileBlockMin?buildProfile({pts:dl.pts,sp:spv,act:act?{pts:act.pts,min:act.src.activeMin>0?act.src.activeMin:0.5}:null,from:from,to:Math.max(to,gapTo),blockMin:inp.profileBlockMin,maxHoldMs:maxHold}):null;
+    subjects.push({kind:'eff',name:name,res:res,db:h.db,allowMs:h.allowMin*MIN_MS,spSource:spSrc,spNote:spNote,judgedPct:judged,profile:prof});
     if(fromRounds&&judged!==null&&judged<60)warnings.push(name+': the setpoint from the rounds could be applied to only '+Math.round(judged)+'% of its trend ('+(h.spHoldH===null?'held until the next round':'trusted ±'+h.spHoldH+' h around each round')+'), so the score reflects that part only.');
     if(res.warn)warnings.push(name+': '+res.warn);
   });
@@ -2392,7 +2484,7 @@ function computeBas(inp){
     subjects.push({kind:'up',name:SV,res:res,confirmMs:confirmMs,signals:sigs.length,rules:rules});
   });
   if(!subjects.length)warnings.push('Nothing could be calculated. Map at least one exchanger delivery temperature, or one cooling/heating delivery signal with limits.');
-  return{from:from,to:to,subjects:subjects,warnings:warnings};
+  return{from:from,to:to,subjects:subjects,warnings:warnings,profOnly:profOnly};
 }
 function metricsFileOf(day){return'metrics-'+day.slice(0,7)+'.json';}
 // ---- STANDALONE TRENDS: a gas meter, electric, anything that is not part of Plant Uptime or Plant Efficiency. One small stored value per day, kind 'val'. ----
@@ -2433,7 +2525,11 @@ function planCustomUpserts(remote,entries){
 // results -> {file: [entries]} grouped by month, plus one run note per month
 function basFiles(calc,runMeta){
   var files={};
-  calc.subjects.forEach(function(s){dayEntries(s.kind,s.name,s.res,runMeta.at).forEach(function(e){(files[metricsFileOf(e.d)]=files[metricsFileOf(e.d)]||[]).push(e);});});
+  calc.subjects.forEach(function(s){dayEntries(s.kind,s.name,s.res,runMeta.at,s.profile).forEach(function(e){(files[metricsFileOf(e.d)]=files[metricsFileOf(e.d)]||[]).push(e);});});
+  (calc.profOnly||[]).forEach(function(p){      // an exchanger with nothing to judge (for example its valve never reached the active level) still keeps its day profile; the whole day is recorded as not judged
+    var pd={};Object.keys(p.profile).forEach(function(k){pd[k]={cov:0,out:0,fg:0,n:0,x:[],g:[{s:0,e:1440,w:p.why}]};});
+    dayEntries('eff',p.name,{perDay:pd,median:0},runMeta.at,p.profile).forEach(function(e){(files[metricsFileOf(e.d)]=files[metricsFileOf(e.d)]||[]).push(e);});
+  });
   Object.keys(files).forEach(function(f){
     var mo=f.slice(8,15),days=files[f].map(function(e){return e.d;}).sort();
     files[f].push({id:'r|'+runMeta.at+'|'+mo,k:'run',at:runMeta.at,by:runMeta.by||'',files:runMeta.files,subjects:calc.subjects.map(function(s){return s.name;}),from:days[0],to:days[days.length-1],cfg:runMeta.cfg});
@@ -3285,10 +3381,13 @@ async function siteLoad(){
   function medGap(pts) { if (pts.length < 2) return 0; var d = [], step = Math.max(1, Math.floor(pts.length / 300)); for (var i = step; i < pts.length; i += step) d.push((pts[i][0] - pts[i - step][0]) / step); d.sort(function(a, b) { return a - b; }); return d[d.length >> 1]; }
   function mtSavedOptions() {
     var out = []; if (S.metrics.some(function(e) { return e && e.k === 'eff'; })) out.push({ path: 'saved:eff', label: 'Plant Efficiency (daily %)', unit: '%' }); if (S.metrics.some(function(e) { return e && e.k === 'up'; })) out.push({ path: 'saved:up', label: 'Plant Uptime (daily %)', unit: '%' });
-    cuNames().forEach(function(nm) { var m = cuMeta(nm); out.push({ path: 'saved:' + nm, label: nm + (m.unit ? ' (' + m.unit + ')' : ''), unit: m.unit }); }); return out;
+    cuNames().forEach(function(nm) { var m = cuMeta(nm); out.push({ path: 'saved:' + nm, label: nm + (m.unit ? ' (' + m.unit + ')' : ''), unit: m.unit }); });
+    return out.concat(savedExchangerOptions(S.metrics, tUnit()));
   }
   function savedPoints(key) {          // one point per day, placed at midday
-    var pts = [], mid = 12 * 3600000;
+    var pts = [], mid = 12 * 3600000, px = key.split('|');
+    if (px[0] === 'pf' && px.length === 3) return profilePoints(S.metrics, px[1], px[2]);
+    if (px[0] === 'eff' && px.length === 2) return exchangerDailyPoints(S.metrics, px[1]);
     if (key === 'eff' || key === 'up') {
       var by = {}; S.metrics.forEach(function(e) { if (!e || e.k !== key || !e.d) return; var d = by[e.d] || (by[e.d] = { all: { cov: 0, out: 0 }, s: {} }), c = d.s[e.s] || (d.s[e.s] = { cov: 0, out: 0 }); c.cov += e.cov; c.out += e.out; d.all.cov += e.cov; d.all.out += e.out; });
       Object.keys(by).sort().forEach(function(k) { var v = null; if (key === 'eff') v = by[k].all.cov ? 100 * (by[k].all.out === undefined ? 0 : (by[k].all.cov - by[k].all.out)) / by[k].all.cov : null; else Object.keys(by[k].s).forEach(function(sn) { var c = by[k].s[sn]; if (c.cov) { var x = 100 * (c.cov - c.out) / c.cov; if (v === null || x < v) v = x; } }); if (v !== null) pts.push([dayStartMs(k) + mid, Math.round(v * 1e4) / 1e4]); });
@@ -3320,9 +3419,9 @@ async function siteLoad(){
     var key = path.slice(6), o = mtSavedOptions().filter(function(x) { return x.path === path; })[0]; if (!o) return;
     if (S.mt.series.some(function(s) { return s.path === path; })) { toast('That trend is already on the chart'); return; }
     if (S.mt.series.length >= 8) { toast('Up to 8 trends at a time. Remove one first.'); return; }
-    var pts = savedPoints(key), unit = normUnit(o.unit), agg = (key === 'eff' || key === 'up') ? 'avg' : cuMeta(key).agg;
+    var pts = savedPoints(key), unit = normUnit(o.unit), isX = /^(eff|pf)\|/.test(key), agg = (key === 'eff' || key === 'up' || isX) ? 'avg' : cuMeta(key).agg;
     if (!pts.length) { toast('That trend has no saved days yet'); return; }
-    S.mt.series.push({ id: 's' + (++mtSeq), src: 'saved', agg: agg, style: (agg === 'sum' || agg === 'diff') ? 'bar' : 'line', res: (agg === 'sum' || agg === 'diff') ? '1d' : 'raw', path: path, label: o.label.replace(/ \([^)]*\)$/, ''), unit: unit, pts: pts, axis: assignAxis(S.mt.series, unit), ci: mtCi(), vis: true });
+    S.mt.series.push({ id: 's' + (++mtSeq), src: 'saved', agg: agg, style: (agg === 'sum' || agg === 'diff') ? 'bar' : 'line', res: (agg === 'sum' || agg === 'diff') ? '1d' : 'raw', path: path, label: isX ? o.label : o.label.replace(/ \([^)]*\)$/, ''), unit: unit, pts: pts, axis: assignAxis(S.mt.series, unit), ci: mtCi(), vis: true });
     S.mt.msg = ''; mtRefresh();
   }
   function mtAddPlant(path) {
@@ -3569,7 +3668,10 @@ async function siteLoad(){
   function mtCardHtml() {
     S.mt.opts = numericLeafOptions(S.records);
     var groups = {}, order = []; S.mt.opts.forEach(function(o) { if (!groups[o.group]) { groups[o.group] = []; order.push(o.group); } groups[o.group].push(o); });
-    var saved = mtSavedOptions(), savedHtml = saved.length ? '<optgroup label="Saved daily trends">' + saved.map(function(o) { return '<option value="' + esc(o.path) + '">' + esc(o.label) + '</option>'; }).join('') + '</optgroup>' : '';
+    var saved = mtSavedOptions(), savedHtml = '', savedMain = saved.filter(function(o) { return !o.group; }), savedGroups = []; saved.forEach(function(o) { if (o.group && savedGroups.indexOf(o.group) < 0) savedGroups.push(o.group); });
+    var savedOpt = function(o) { return '<option value="' + esc(o.path) + '">' + esc(o.label) + '</option>'; };
+    if (savedMain.length) savedHtml += '<optgroup label="Saved daily trends">' + savedMain.map(savedOpt).join('') + '</optgroup>';
+    savedGroups.forEach(function(g) { savedHtml += '<optgroup label="Saved daily trends · ' + esc(g) + (loopOf(g) ? ' (' + esc(loopOf(g)) + ')' : '') + '">' + saved.filter(function(o) { return o.group === g; }).map(savedOpt).join('') + '</optgroup>'; });
     var sel = '<select id="mt-add" class="fld"><option value="">Choose a reading…</option>' + savedHtml + order.map(function(g) { return '<optgroup label="' + esc(g) + '">' + groups[g].map(function(o) { return '<option value="' + esc(o.path) + '">' + esc(o.label) + '</option>'; }).join('') + '</optgroup>'; }).join('') + '</select>';
     return '<div class="card" id="mt-card"><h2 class="c">Multi-trend compare<small>temporary: nothing here is saved</small></h2><div class="pad"><p class="note">Overlay readings from the plant rounds with each other, and with a trend from outside such as a BAS export (CSV). Time runs along the bottom; each unit gets its own real-value scale (left and right), and you can adjust the scales, shift a trend in time, or compare shapes. Every trend can be drawn as a line or as bars, with one point per reading, 5 minutes, 15 minutes, hour, day, week or month. It clears when you press Clear or reload the page.</p>' +
       '<div class="mtbar"><label>Add a reading from the plant rounds' + sel + '</label><button class="btn" id="mt-add-btn">Add to chart</button><label>Import a CSV trend (for example from the BAS)<input type="file" id="mt-csv" class="fld" accept=".csv,.txt,text/csv"></label><button class="btn" id="mt-clear">Clear all trends</button></div>' +
@@ -3769,15 +3871,36 @@ async function siteLoad(){
     S.mt.msg = added ? 'Added ' + added + ' trend' + (added === 1 ? '' : 's') + ' from ' + m.file + '. The time axis now fits the imported trend’s dates and plant readings are shown for that same period; untick “Fit the time axis” to follow the page date range instead.' + (skippedBad ? ' Left out ' + skippedBad.toLocaleString() + ' readings the BAS marked down, stale, fault, disabled or null.' : '') + (bad.length ? ' Skipped: ' + bad.join('; ') + '.' : '') : 'Nothing was added: ' + (bad.join('; ') || 'no column was selected') + '.';
     mtRefresh();
   }
+  function exchangerSvg(e) {          // one day of delivery against setpoint (lines) with the valve under it, from the stored blocks
+    var n = e.dl.length, W = 260, H = 70, vals = [], i; for (i = 0; i < n; i++) { if (typeof e.dl[i] === 'number') vals.push(e.dl[i]); if (e.sp && typeof e.sp[i] === 'number') vals.push(e.sp[i]); }
+    if (vals.length < 2) return ''; var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals); if (hi - lo < 20) { lo -= 10; hi += 10; }
+    var X = function(k) { return 4 + (W - 8) * (n > 1 ? k / (n - 1) : 0); }, Y = function(v) { return 4 + (H - 8) * (1 - (v - lo) / (hi - lo)); };
+    var line = function(a, cls) { var d = '', pen = false; for (var k = 0; k < n; k++) { if (typeof a[k] !== 'number') { pen = false; continue; } d += (pen ? 'L' : 'M') + X(k).toFixed(1) + ' ' + Y(a[k]).toFixed(1); pen = true; } return d ? '<path d="' + d + '" fill="none" class="' + cls + '"/>' : ''; };
+    var valve = ''; if (e.vm) for (var k2 = 0; k2 < n; k2++) if (typeof e.vm[k2] === 'number') { var h = Math.max(1, 14 * e.vm[k2] / 1000); valve += '<rect x="' + (X(k2) - 3).toFixed(1) + '" y="' + (H - h).toFixed(1) + '" width="6" height="' + h.toFixed(1) + '" class="xv"/>'; }
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" role="img" aria-label="Delivery against setpoint with valve position, ' + esc(e.d) + '">' + valve + line(e.sp || [], 'xs') + line(e.dl, 'xd') + '</svg>';
+  }
+  function exchangerCardsHtml() {          // one card per exchanger from the stored BAS results; needs no round sheet
+    var names = exchangerNamesAll(); if (!names.length) return '';
+    var w = basWindow(), t = new Date(), to30 = isoOf(t), from30 = isoOf(new Date(t.getFullYear(), t.getMonth(), t.getDate() - 29)), tu = tUnit(), bas = S.settings.bas;
+    var cards = names.map(function(n) {
+      var c = exchangerCardData(S.metrics, n, w.from, w.to, from30, to30), st = basStatus(c.pct, bas.effTarget), lp = loopOf(n), pc = function(v) { return v === null ? '—' : r1(v, 1) + '%'; };
+      var cur = c.cur ? '<dt>Latest delivery</dt><dd>' + r1(c.cur.dl, 1) + ' ' + esc(tu) + (c.cur.sp !== null ? ' against setpoint ' + r1(c.cur.sp, 1) + ' (' + (c.cur.dl - c.cur.sp >= 0 ? '+' : '') + r1(c.cur.dl - c.cur.sp, 1) + ')' : '') + '</dd>' + (c.cur.vm !== null ? '<dt>Valve</dt><dd>' + r1(c.cur.vm, 0) + '%</dd>' : '') + '<dt>As of</dt><dd>' + esc(dayLabel(c.cur.day)) + ' ' + esc(c.cur.hhmm) + ' (hourly average)</dd>' : '<dt>Latest delivery</dt><dd>No stored day profile yet. Upload the trends again to add it.</dd>';
+      return '<div class="ucard"><h3><span>' + esc(n) + '</span><span class="chip ' + st.c + '">' + st.i + ' ' + esc(st.t) + '</span></h3>' + (lp ? '<div class="cap">' + esc(lp) + '</div>' : '') +
+        '<dl><dt>Efficiency, ' + esc(w.label) + '</dt><dd>' + pc(c.pct) + ' (' + c.days + ' day' + (c.days === 1 ? '' : 's') + ')</dd><dt>Last 30 days</dt><dd>' + pc(c.pct30) + '</dd><dt>Excursions</dt><dd>' + c.xn + '</dd>' + cur + '</dl>' +
+        (c.last ? exchangerSvg(c.last) + '<div class="cap">' + esc(dayLabel(c.last.d)) + ': delivery (solid), setpoint (dashed), valve (bars)</div>' : '') + '</div>';
+    });
+    return '<h2 class="deeper" id="eqx">Heat exchangers (BAS)</h2><div class="ucards">' + cards.join('') + '</div>';
+  }
   function renderEquipment() {
-    var el = $('p-equip'), out = '';
+    var el = $('p-equip'), out = '', xc = (SITE.bas && SITE.bas.profile) ? exchangerCardsHtml() : '';
+    if (!S.records.length && xc) { el.innerHTML = xc; return; }
     if (!S.records.length) { el.innerHTML = '<div class="card"><div class="empty">No rounds loaded yet.</div></div>'; return; }
     if (!V.recs.length) { el.innerHTML = '<div class="card"><div class="empty">No rounds in the selected range (' + esc(rangeLabel()) + '). Choose another range, or press Back to latest.</div></div>'; return; }
     var recs = V.recs, latest = V.latest, units = unitList(recs), shownN = 0, info = eqInfo(units), fp = {}, lcm = {}, oi = {};
     flagList(latest, S.rules).forEach(function(f) { fp[f.path] = f.text; }); lastChecked(recs, V.now).forEach(function(x) { lcm[x.sec.id + '|' + x.name] = x; }); eqOtherInfo().forEach(function(o) { oi[o.name] = o; });
     S.eqBad = {}; Object.keys(info).forEach(function(k) { S.eqBad[k] = info[k].bad; }); Object.keys(oi).forEach(function(n) { S.eqBad['other|' + n] = oi[n].bad; });
     eqFocusSetup(units);
-    out += equipTopHtml(units) + '<h2 class="deeper" id="eqcards">Equipment cards</h2>' + eqFocusHtml() + eqPickerHtml(units, lcm);
+    out += xc + equipTopHtml(units) + '<h2 class="deeper" id="eqcards">Equipment cards</h2>' + eqFocusHtml() + eqPickerHtml(units, lcm);
     SECTIONS.forEach(function(sec) {
       var us = units.filter(function(u) { return u.sec.id === sec.id && eqShown(u); }); if (!us.length) return; shownN += us.length;
       out += '<div class="sechead">' + esc(sec.title) + '<small>' + ({ cool: 'Cooling', heat: 'Heating', shared: 'Shared' })[sec.group] + '</small></div><div class="ucards">';
@@ -4871,7 +4994,7 @@ async function siteLoad(){
     B.busy = true; $('bas-calc').disabled = true; $('bas-calc').textContent = 'Calculating…';
     await new Promise(function(r) { setTimeout(r, 40); });
     try {
-      var calc = series.length ? computeBas({ series: series, bas: S.settings.bas, records: S.records, rules: S.rules, coMaxHoldMin: $('bas-type').value === 'cov' ? 360 : undefined }) : { from: null, to: null, subjects: [], warnings: [] }, by = $('bas-by').value.trim(), at = new Date().toISOString();
+      var calc = series.length ? computeBas({ series: series, bas: S.settings.bas, records: S.records, rules: S.rules, profileBlockMin: (SITE.bas && SITE.bas.profile) ? PROFILE_BLOCK_MIN : 0, coMaxHoldMin: $('bas-type').value === 'cov' ? 360 : undefined }) : { from: null, to: null, subjects: [], warnings: [] }, by = $('bas-by').value.trim(), at = new Date().toISOString();
       var meta = { at: at, by: by, files: B.files.filter(function(f) { return f.det; }).map(function(f) { return { name: f.name, rows: f.det.rowCount }; }), cfg: { allowMin: S.settings.bas.allowMin, lossConfirmMin: S.settings.bas.lossConfirmMin, defaultDb: S.settings.bas.defaultDb } };
       var ign = (series.rejects || []).map(function(r) { var parts = []; if (r.below) parts.push(fmtNum(r.below) + ' below ' + fmtNum(r.min) + (r.unit ? ' ' + r.unit : '')); if (r.above) parts.push(fmtNum(r.above) + ' above ' + fmtNum(r.max) + (r.unit ? ' ' + r.unit : '')); return { what: r.what, text: parts.join(', ') }; });
       if (ign.length) { meta.cfg.ignored = ign; ign.forEach(function(x) { calc.warnings.push(x.what + ': ' + x.text + ' reading(s) ignored as outside the valid range (counted as no data, not as a loss).'); }); }
